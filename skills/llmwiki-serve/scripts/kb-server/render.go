@@ -795,15 +795,12 @@ body{
 .theme-trigger[aria-expanded="true"] .caret{transform:rotate(180deg)}
 
 .theme-popover{
-  position:absolute;right:0;top:calc(100% + 8px);width:308px;z-index:60;
+  position:fixed;right:20px;top:62px;width:308px;z-index:200;
   padding:12px;border-radius:14px;
   background:var(--surface);border:1px solid var(--border-strong);
   box-shadow:var(--shadow-pop);
-  transform-origin:top right;
-  animation:popIn .14s ease-out;
 }
 .theme-popover[hidden]{display:none}
-@keyframes popIn{from{opacity:0;transform:translateY(-4px) scale(.97)}to{opacity:1;transform:translateY(0) scale(1)}}
 
 .tp-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;padding:0 2px}
 .tp-title{font-size:12px;font-weight:700;color:var(--fg-heading);letter-spacing:.02em}
@@ -1183,46 +1180,47 @@ dialog.palette::backdrop{background:rgba(12,14,18,.52);backdrop-filter:blur(5px)
         <span id="themeLabel">和纸苔绿</span>
         <svg class="caret" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6l4 4 4-4"/></svg>
       </button>
-      <div class="theme-popover" id="themePopover" role="menu" hidden>
-        <div class="tp-head">
-          <span class="tp-title">阅读配色方案</span>
-          <button class="tp-auto" type="button" data-pick="auto">跟随系统</button>
-        </div>
-        <div class="tp-group-label">浅色 · 日间阅读</div>
-        <div class="tp-grid">
-          <button class="tp-opt" type="button" data-pick="washi" style="--sw-bg:#f4f1ea;--sw-sf:#fcfbf8;--sw-bd:#cfc6b3;--sw-ac:#186049">
-            <span class="tp-opt-left"><span class="tp-preview"><i class="sw-sf"></i><i class="sw-ac"></i></span><span class="tp-meta"><span class="tp-name">和纸苔绿</span><span class="tp-sub">温润米白 · 沉静苔青</span></span></span>
-            <span class="tp-check">✓</span>
-          </button>
-          <button class="tp-opt" type="button" data-pick="porcelain" style="--sw-bg:#f2f5fa;--sw-sf:#ffffff;--sw-bd:#c4cfe0;--sw-ac:#2557d6">
-            <span class="tp-opt-left"><span class="tp-preview"><i class="sw-sf"></i><i class="sw-ac"></i></span><span class="tp-meta"><span class="tp-name">晴空钴蓝</span><span class="tp-sub">通透冷白 · 清晰工程感</span></span></span>
-            <span class="tp-check">✓</span>
-          </button>
-          <button class="tp-opt" type="button" data-pick="sepia" style="--sw-bg:#f2e8d4;--sw-sf:#fbf4e6;--sw-bd:#c9b490;--sw-ac:#a04318">
-            <span class="tp-opt-left"><span class="tp-preview"><i class="sw-sf"></i><i class="sw-ac"></i></span><span class="tp-meta"><span class="tp-name">暖杏羊皮</span><span class="tp-sub">低蓝光纸感 · 久读护眼</span></span></span>
-            <span class="tp-check">✓</span>
-          </button>
-        </div>
-        <div class="tp-group-label">深色 · 夜间专注</div>
-        <div class="tp-grid">
-          <button class="tp-opt" type="button" data-pick="obsidian" style="--sw-bg:#0f110f;--sw-sf:#171a17;--sw-bd:#383d35;--sw-ac:#5ec2a3">
-            <span class="tp-opt-left"><span class="tp-preview"><i class="sw-sf"></i><i class="sw-ac"></i></span><span class="tp-meta"><span class="tp-name">墨砚松烟</span><span class="tp-sub">深邃黑灰 · 翡翠高对比</span></span></span>
-            <span class="tp-check">✓</span>
-          </button>
-          <button class="tp-opt" type="button" data-pick="midnight" style="--sw-bg:#0b0f17;--sw-sf:#121823;--sw-bd:#324056;--sw-ac:#7aa2f7">
-            <span class="tp-opt-left"><span class="tp-preview"><i class="sw-sf"></i><i class="sw-ac"></i></span><span class="tp-meta"><span class="tp-name">午夜靛青</span><span class="tp-sub">深海蓝黑 · 极客夜间</span></span></span>
-            <span class="tp-check">✓</span>
-          </button>
-          <button class="tp-opt" type="button" data-pick="plum" style="--sw-bg:#110e18;--sw-sf:#191522;--sw-bd:#3f3453;--sw-ac:#cf9fff">
-            <span class="tp-opt-left"><span class="tp-preview"><i class="sw-sf"></i><i class="sw-ac"></i></span><span class="tp-meta"><span class="tp-name">绛紫星云</span><span class="tp-sub">微醺暗紫 · 柔焦星辉</span></span></span>
-            <span class="tp-check">✓</span>
-          </button>
-        </div>
-      </div>
     </div>
   </div>
   <div class="read-progress" id="readProgress"></div>
 </header>
+
+<div class="theme-popover" id="themePopover" role="menu" hidden>
+  <div class="tp-head">
+    <span class="tp-title">阅读配色方案</span>
+    <button class="tp-auto" type="button" data-pick="auto">跟随系统</button>
+  </div>
+  <div class="tp-group-label">浅色 · 日间阅读</div>
+  <div class="tp-grid">
+    <button class="tp-opt" type="button" data-pick="washi" style="--sw-bg:#f4f1ea;--sw-sf:#fcfbf8;--sw-bd:#cfc6b3;--sw-ac:#186049">
+      <span class="tp-opt-left"><span class="tp-preview"><i class="sw-sf"></i><i class="sw-ac"></i></span><span class="tp-meta"><span class="tp-name">和纸苔绿</span><span class="tp-sub">温润米白 · 沉静苔青</span></span></span>
+      <span class="tp-check">✓</span>
+    </button>
+    <button class="tp-opt" type="button" data-pick="porcelain" style="--sw-bg:#f2f5fa;--sw-sf:#ffffff;--sw-bd:#c4cfe0;--sw-ac:#2557d6">
+      <span class="tp-opt-left"><span class="tp-preview"><i class="sw-sf"></i><i class="sw-ac"></i></span><span class="tp-meta"><span class="tp-name">晴空钴蓝</span><span class="tp-sub">通透冷白 · 清晰工程感</span></span></span>
+      <span class="tp-check">✓</span>
+    </button>
+    <button class="tp-opt" type="button" data-pick="sepia" style="--sw-bg:#f2e8d4;--sw-sf:#fbf4e6;--sw-bd:#c9b490;--sw-ac:#a04318">
+      <span class="tp-opt-left"><span class="tp-preview"><i class="sw-sf"></i><i class="sw-ac"></i></span><span class="tp-meta"><span class="tp-name">暖杏羊皮</span><span class="tp-sub">低蓝光纸感 · 久读护眼</span></span></span>
+      <span class="tp-check">✓</span>
+    </button>
+  </div>
+  <div class="tp-group-label">深色 · 夜间专注</div>
+  <div class="tp-grid">
+    <button class="tp-opt" type="button" data-pick="obsidian" style="--sw-bg:#0f110f;--sw-sf:#171a17;--sw-bd:#383d35;--sw-ac:#5ec2a3">
+      <span class="tp-opt-left"><span class="tp-preview"><i class="sw-sf"></i><i class="sw-ac"></i></span><span class="tp-meta"><span class="tp-name">墨砚松烟</span><span class="tp-sub">深邃黑灰 · 翡翠高对比</span></span></span>
+      <span class="tp-check">✓</span>
+    </button>
+    <button class="tp-opt" type="button" data-pick="midnight" style="--sw-bg:#0b0f17;--sw-sf:#121823;--sw-bd:#324056;--sw-ac:#7aa2f7">
+      <span class="tp-opt-left"><span class="tp-preview"><i class="sw-sf"></i><i class="sw-ac"></i></span><span class="tp-meta"><span class="tp-name">午夜靛青</span><span class="tp-sub">深海蓝黑 · 极客夜间</span></span></span>
+      <span class="tp-check">✓</span>
+    </button>
+    <button class="tp-opt" type="button" data-pick="plum" style="--sw-bg:#110e18;--sw-sf:#191522;--sw-bd:#3f3453;--sw-ac:#cf9fff">
+      <span class="tp-opt-left"><span class="tp-preview"><i class="sw-sf"></i><i class="sw-ac"></i></span><span class="tp-meta"><span class="tp-name">绛紫星云</span><span class="tp-sub">微醺暗紫 · 柔焦星辉</span></span></span>
+      <span class="tp-check">✓</span>
+    </button>
+  </div>
+</div>
 
 <div class="sidebar-backdrop" id="sideBackdrop"></div>
 
@@ -1322,14 +1320,15 @@ dialog.palette::backdrop{background:rgba(12,14,18,.52);backdrop-filter:blur(5px)
     themePopover.hidden = !open;
     themeTrigger.setAttribute('aria-expanded', String(open));
   });
-  themePicks.forEach(btn => {
-    btn.addEventListener('click', () => {
-      applyTheme(btn.dataset.pick, true);
-      closeThemePopover();
-    });
+  themePopover.addEventListener('click', e => {
+    e.stopPropagation();
+    const btn = e.target.closest('[data-pick]');
+    if (!btn) return;
+    applyTheme(btn.dataset.pick, true);
+    closeThemePopover();
   });
   document.addEventListener('click', e => {
-    if (!themeWrap.contains(e.target)) closeThemePopover();
+    if (!themeTrigger.contains(e.target) && !themePopover.contains(e.target)) closeThemePopover();
   });
 
   // Mobile sidebar drawer + backdrop
