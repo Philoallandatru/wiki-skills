@@ -1,0 +1,132 @@
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestFicusKBIntegrationAndExclusions(t *testing.T) {
+	ficusWiki := `C:\Users\Administrator\Documents\ChatGPT\我的坚果云\Ficus-KB\wiki`
+	if _, err := os.Stat(ficusWiki); err != nil {
+		t.Skip("Ficus-KB not present")
+	}
+
+	cache := NewLRUCache(512)
+	store, err := NewStore(ficusWiki, []string{"private", "diary", ".obsidian", ".git", ".llmwiki"}, cache)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	if store.DocCount() < 60 {
+		t.Fatalf("expected >=60 docs in Ficus-KB/wiki, got %d", store.DocCount())
+	}
+
+	h := buildHandler("Ficus-KB", store, cache)
+
+	// Cold request -> MISS
+	req1 := httptest.NewRequest("GET", "/llm/kv-cache-tiering-principles.md", nil)
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK || rec1.Header().Get("X-Cache") != "MISS" {
+		t.Fatalf("unexpected cold response: code=%d cache=%s", rec1.Code, rec1.Header().Get("X-Cache"))
+	}
+	if !strings.Contains(rec1.Body.String(), "KV Cache") {
+		t.Fatalf("missing expected content")
+	}
+
+	// Warm request -> HIT
+	req2 := httptest.NewRequest("GET", "/llm/kv-cache-tiering-principles.md", nil)
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || rec2.Header().Get("X-Cache") != "HIT" {
+		t.Fatalf("unexpected warm response: code=%d cache=%s", rec2.Code, rec2.Header().Get("X-Cache"))
+	}
+
+	// Chinese FTS5 trigram search
+	hits, err := store.Search("链路", 10)
+	if err != nil || len(hits) == 0 {
+		t.Fatalf("expected Chinese short search hits, got %d err=%v", len(hits), err)
+	}
+	hits3, err := store.Search("显存装不下", 10)
+	if err != nil || len(hits3) == 0 {
+		t.Fatalf("expected Chinese FTS5 trigram search hits, got %d err=%v", len(hits3), err)
+	}
+
+	// Static HTML asset inside nested sub-wiki
+	reqAsset := httptest.NewRequest("GET", "/llm/llamacpp-research/llamacpp-parameters-handbook.zh-CN.html", nil)
+	recAsset := httptest.NewRecorder()
+	h.ServeHTTP(recAsset, reqAsset)
+	if recAsset.Code != http.StatusOK {
+		t.Fatalf("expected 200 for static html asset, got %d", recAsset.Code)
+	}
+}
+
+func TestExcludedDirsAndHotReload(t *testing.T) {
+	tmp := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(tmp, "private"), 0o755)
+	_ = os.MkdirAll(filepath.Join(tmp, "diary"), 0o755)
+	_ = os.MkdirAll(filepath.Join(tmp, "specs"), 0o755)
+	_ = os.WriteFile(filepath.Join(tmp, "private", "secret.md"), []byte("# Secret"), 0o644)
+	_ = os.WriteFile(filepath.Join(tmp, "diary", "2026.md"), []byte("# Diary"), 0o644)
+	_ = os.WriteFile(filepath.Join(tmp, "specs", "a.md"), []byte("---\ntitle: Alpha\n---\n\nSee [[b]]."), 0o644)
+	_ = os.WriteFile(filepath.Join(tmp, "specs", "b.md"), []byte("---\ntitle: Beta\n---\n\nBeta body."), 0o644)
+
+	cache := NewLRUCache(64)
+	store, err := NewStore(tmp, []string{"private", "diary"}, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if store.DocCount() != 2 {
+		t.Fatalf("expected 2 docs (private/diary excluded), got %d", store.DocCount())
+	}
+
+	h := buildHandler("Test", store, cache)
+	recPriv := httptest.NewRecorder()
+	h.ServeHTTP(recPriv, httptest.NewRequest("GET", "/private/secret.md", nil))
+	if recPriv.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for private/, got %d", recPriv.Code)
+	}
+
+	recPage := httptest.NewRecorder()
+	h.ServeHTTP(recPage, httptest.NewRequest("GET", "/specs/a.md", nil))
+	if !strings.Contains(recPage.Body.String(), `href="/specs/b.md"`) {
+		t.Fatalf("expected wikilink resolved to /specs/b.md, got: %s", recPage.Body.String())
+	}
+	recBacklink := httptest.NewRecorder()
+	h.ServeHTTP(recBacklink, httptest.NewRequest("GET", "/specs/b.md", nil))
+	if !strings.Contains(recBacklink.Body.String(), "引用本文的页面") || !strings.Contains(recBacklink.Body.String(), "Alpha") {
+		t.Fatalf("expected backlink to Alpha on b.md")
+	}
+}
+
+func BenchmarkWarmCacheHit(b *testing.B) {
+	tmp := b.TempDir()
+	_ = os.MkdirAll(filepath.Join(tmp, "wiki"), 0o755)
+	for i := 0; i < 1000; i++ {
+		p := filepath.Join(tmp, "wiki", fmt.Sprintf("doc-%04d.md", i))
+		_ = os.WriteFile(p, []byte(fmt.Sprintf("---\ntitle: Doc %d\n---\n\n# Doc %d\n\nContent paragraph.\n", i, i)), 0o644)
+	}
+	cache := NewLRUCache(2048)
+	store, err := NewStore(tmp, nil, cache)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer store.Close()
+	h := buildHandler("Bench", store, cache)
+
+	// Warm up
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/wiki/doc-0042.md", nil))
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/wiki/doc-0042.md", nil))
+	}
+}

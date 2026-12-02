@@ -1,7 +1,7 @@
 __pycache__/
 *.py[cod]
 *.exe
-kb-server
 kb-server-linux
+**/scripts/kb-server/kb-server
 .DS_Store
 Thumbs.db
