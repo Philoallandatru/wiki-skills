@@ -5,7 +5,12 @@ description: Serve, cross-compile, and deploy a lightweight single-binary Go web
 
 # llmwiki-serve
 
-Serve any Markdown vault or sub-wiki with sub-millisecond cached page delivery using the self-contained Go module in [scripts/kb-server](scripts/kb-server/main.go). Zero CGO, single executable, automatic incremental refresh, and built-in `private/` + `diary/` exclusion.
+Serve any Markdown vault or sub-wiki with sub-millisecond cached page delivery using the self-contained Go module in [scripts/kb-server](scripts/kb-server/main.go). Zero CGO, single executable, 6 switchable light/dark themes, live sidebar filtering, directory card grids, prev/next navigation, reading stats, automatic incremental refresh, and built-in `private/` + `diary/` exclusion.
+
+## Prerequisites (Build Machine Only)
+
+- Building from source requires **Go 1.27.4+** (matching `go.mod`). Target deployment servers **do not need Go** if you copy over a compiled binary.
+- Quick install: Windows `winget install GoLang.Go`, macOS `brew install go`, or official tarball from `https://go.dev/dl/`. If module download is slow in China, set `go env -w GOPROXY=https://goproxy.cn,direct`.
 
 ## Workflows
 

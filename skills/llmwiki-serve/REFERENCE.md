@@ -21,6 +21,13 @@ Go source lives in [main.go](scripts/kb-server/main.go), [index.go](scripts/kb-s
 - `/api/search?q=...` — JSON search API used by the `Ctrl+K` / `/` search palette
 - `/healthz` — JSON stats (`docs`, `cacheEntries`, `cacheHits`, `cacheMisses`)
 
+## Web Reader UI & Built-in Themes
+
+- **6 switchable color palettes** (+ `auto` OS sync, persisted in `localStorage` `kb-theme`):
+  - Light: `washi` (和纸苔绿), `porcelain` (晴空钴蓝), `sepia` (暖杏羊皮)
+  - Dark: `obsidian` (墨砚松烟), `midnight` (午夜靛青), `plum` (绛紫星云)
+- **Navigation & Reading UX**: live sidebar filter (`Enter` submits full-text search), collapse/expand all directories, right TOC rail, scroll reading-progress bar, code block language header + copy button, reading time/word count/updated date strip, backlinks grid, prev/next sibling pager, and styled directory card grids for folders without `index.md`/`README.md`.
+
 ## Linux Production Deployment (`systemd` + Caddy)
 
 ```ini
