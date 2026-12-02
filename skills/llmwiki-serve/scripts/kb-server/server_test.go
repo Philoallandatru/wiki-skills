@@ -97,9 +97,25 @@ func TestExcludedDirsAndHotReload(t *testing.T) {
 
 	recPage := httptest.NewRecorder()
 	h.ServeHTTP(recPage, httptest.NewRequest("GET", "/specs/a.md", nil))
-	if !strings.Contains(recPage.Body.String(), `href="/specs/b.md"`) {
-		t.Fatalf("expected wikilink resolved to /specs/b.md, got: %s", recPage.Body.String())
+	body := recPage.Body.String()
+	if !strings.Contains(body, `href="/specs/b.md"`) {
+		t.Fatalf("expected wikilink resolved to /specs/b.md, got: %s", body)
 	}
+	for _, themeID := range []string{"washi", "porcelain", "sepia", "obsidian", "midnight", "plum"} {
+		if !strings.Contains(body, `data-pick="`+themeID+`"`) {
+			t.Fatalf("missing theme preset %s in page", themeID)
+		}
+	}
+	if !strings.Contains(body, "下一篇") || !strings.Contains(body, "Beta") {
+		t.Fatalf("expected next-page pager on a.md")
+	}
+
+	recDir := httptest.NewRecorder()
+	h.ServeHTTP(recDir, httptest.NewRequest("GET", "/specs/", nil))
+	if recDir.Code != http.StatusOK || !strings.Contains(recDir.Body.String(), "doc-grid") {
+		t.Fatalf("expected styled directory grid on /specs/, got code=%d", recDir.Code)
+	}
+
 	recBacklink := httptest.NewRecorder()
 	h.ServeHTTP(recBacklink, httptest.NewRequest("GET", "/specs/b.md", nil))
 	if !strings.Contains(recBacklink.Body.String(), "引用本文的页面") || !strings.Contains(recBacklink.Body.String(), "Alpha") {

@@ -413,6 +413,65 @@ func (s *Store) Tree() *TreeNode {
 	return s.tree
 }
 
+func (s *Store) DirNode(relPosix string) *TreeNode {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.tree == nil {
+		return nil
+	}
+	clean := strings.Trim(strings.TrimPrefix(relPosix, "/"), "/")
+	if clean == "" || clean == "." {
+		return s.tree
+	}
+	cur := s.tree
+	for _, part := range strings.Split(clean, "/") {
+		var found *TreeNode
+		for _, ch := range cur.Children {
+			if ch.IsDir && ch.Name == part {
+				found = ch
+				break
+			}
+		}
+		if found == nil {
+			return nil
+		}
+		cur = found
+	}
+	return cur
+}
+
+func (s *Store) Neighbors(relPosix string) (prev, next *DocMeta) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.tree == nil {
+		return nil, nil
+	}
+	var ordered []string
+	var walk func(*TreeNode)
+	walk = func(n *TreeNode) {
+		for _, ch := range n.Children {
+			if ch.IsDir {
+				walk(ch)
+			} else {
+				ordered = append(ordered, ch.RelPath)
+			}
+		}
+	}
+	walk(s.tree)
+	for i, r := range ordered {
+		if r == relPosix {
+			if i > 0 {
+				prev = s.docs[ordered[i-1]]
+			}
+			if i+1 < len(ordered) {
+				next = s.docs[ordered[i+1]]
+			}
+			break
+		}
+	}
+	return prev, next
+}
+
 func (s *Store) ResolveWikilink(currentDir, rawTarget string) (string, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"flag"
-	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -88,23 +87,8 @@ func buildHandler(siteTitle string, store *Store, cache *LRUCache) http.Handler 
 		}
 
 		if info.IsDir() {
-			entries, _ := os.ReadDir(abs)
-			var list strings.Builder
-			list.WriteString(fmt.Sprintf("<h1>/%s</h1><ul>", rel))
-			for _, e := range entries {
-				if strings.HasPrefix(e.Name(), ".") || store.IsExcludedRel(strings.TrimPrefix(rel+"/"+e.Name(), "/")) {
-					continue
-				}
-				suffix := ""
-				if e.IsDir() {
-					suffix = "/"
-				}
-				href := "/" + strings.TrimPrefix(rel+"/"+e.Name()+suffix, "/")
-				list.WriteString(fmt.Sprintf(`<li><a href="%s">%s%s</a></li>`, href, e.Name(), suffix))
-			}
-			list.WriteString("</ul>")
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			_, _ = w.Write(renderShell(siteTitle, nil, false, list.String(), store.Tree(), nil, store.DocCount(), false))
+			_, _ = w.Write(renderDirPage(siteTitle, rel, abs, store))
 			return
 		}
 
