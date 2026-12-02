@@ -71,9 +71,15 @@ func TestExcludedDirsAndHotReload(t *testing.T) {
 	tmp := t.TempDir()
 	_ = os.MkdirAll(filepath.Join(tmp, "private"), 0o755)
 	_ = os.MkdirAll(filepath.Join(tmp, "diary"), 0o755)
-	_ = os.MkdirAll(filepath.Join(tmp, "specs"), 0o755)
+	_ = os.MkdirAll(filepath.Join(tmp, "_archive"), 0o755)
+	_ = os.MkdirAll(filepath.Join(tmp, "specs", "_wip"), 0o755)
 	_ = os.WriteFile(filepath.Join(tmp, "private", "secret.md"), []byte("# Secret"), 0o644)
 	_ = os.WriteFile(filepath.Join(tmp, "diary", "2026.md"), []byte("# Diary"), 0o644)
+	_ = os.WriteFile(filepath.Join(tmp, "_root_draft.md"), []byte("# RootDraft"), 0o644)
+	_ = os.WriteFile(filepath.Join(tmp, "_archive", "old.md"), []byte("# OldArchive"), 0o644)
+	_ = os.WriteFile(filepath.Join(tmp, "specs", "_hidden.md"), []byte("# HiddenSpec"), 0o644)
+	_ = os.WriteFile(filepath.Join(tmp, "specs", "_asset.txt"), []byte("hidden asset"), 0o644)
+	_ = os.WriteFile(filepath.Join(tmp, "specs", "_wip", "note.md"), []byte("# WipNote"), 0o644)
 	_ = os.WriteFile(filepath.Join(tmp, "specs", "a.md"), []byte("---\ntitle: Alpha\n---\n\nSee [[b]]."), 0o644)
 	_ = os.WriteFile(filepath.Join(tmp, "specs", "b.md"), []byte("---\ntitle: Beta\n---\n\nBeta body."), 0o644)
 
@@ -89,10 +95,12 @@ func TestExcludedDirsAndHotReload(t *testing.T) {
 	}
 
 	h := buildHandler("Test", store, cache)
-	recPriv := httptest.NewRecorder()
-	h.ServeHTTP(recPriv, httptest.NewRequest("GET", "/private/secret.md", nil))
-	if recPriv.Code != http.StatusNotFound {
-		t.Fatalf("expected 404 for private/, got %d", recPriv.Code)
+	for _, blocked := range []string{"/private/secret.md", "/_root_draft.md", "/_archive/old.md", "/specs/_hidden.md", "/specs/_asset.txt", "/specs/_wip/note.md", "/specs/_wip/"} {
+		recPriv := httptest.NewRecorder()
+		h.ServeHTTP(recPriv, httptest.NewRequest("GET", blocked, nil))
+		if recPriv.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for %s, got %d", blocked, recPriv.Code)
+		}
 	}
 
 	recPage := httptest.NewRecorder()
@@ -112,8 +120,12 @@ func TestExcludedDirsAndHotReload(t *testing.T) {
 
 	recDir := httptest.NewRecorder()
 	h.ServeHTTP(recDir, httptest.NewRequest("GET", "/specs/", nil))
-	if recDir.Code != http.StatusOK || !strings.Contains(recDir.Body.String(), "doc-grid") {
+	dirBody := recDir.Body.String()
+	if recDir.Code != http.StatusOK || !strings.Contains(dirBody, "doc-grid") {
 		t.Fatalf("expected styled directory grid on /specs/, got code=%d", recDir.Code)
+	}
+	if strings.Contains(dirBody, "_hidden") || strings.Contains(dirBody, "_wip") || strings.Contains(dirBody, "_asset") {
+		t.Fatalf("expected _-prefixed entries omitted from /specs/ listing")
 	}
 
 	recBacklink := httptest.NewRecorder()

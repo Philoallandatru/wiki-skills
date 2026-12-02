@@ -116,7 +116,7 @@ func (s *Store) IsExcludedRel(relPosix string) bool {
 		if part == "" || part == "." {
 			continue
 		}
-		if strings.HasPrefix(part, ".") || s.excludes[strings.ToLower(part)] {
+		if strings.HasPrefix(part, ".") || strings.HasPrefix(part, "_") || s.excludes[strings.ToLower(part)] {
 			return true
 		}
 	}

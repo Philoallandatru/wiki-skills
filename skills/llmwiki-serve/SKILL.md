@@ -35,7 +35,7 @@ Serve any Markdown vault or sub-wiki with sub-millisecond cached page delivery u
 
 3. **Run in production**:
    - Start with `--addr 127.0.0.1:8787` behind Caddy or Nginx (automatic HTTPS + compression), or directly on `--addr 0.0.0.0:8787`.
-   - Use `--exclude` to hide sensitive folders (defaults already skip `private`, `diary`, `.obsidian`, `.git`, `.llmwiki`, `node_modules`).
+   - Use `--exclude` to hide sensitive folders (defaults already skip `.` and `_`-prefixed files/folders, plus `private`, `diary`, `.obsidian`, `.git`, `.llmwiki`, `node_modules`).
    - Use `--scan-interval 5s` (default) so Git/Nutstore sync changes appear within seconds without restarting.
 
 See [REFERENCE.md](REFERENCE.md) for all CLI flags, HTTP endpoints, `systemd` unit, and Caddy reverse-proxy config.

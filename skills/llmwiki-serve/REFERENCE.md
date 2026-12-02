@@ -11,7 +11,7 @@ Go source lives in [main.go](scripts/kb-server/main.go), [index.go](scripts/kb-s
 | `--title` | folder basename | Site title shown in header and `<title>` |
 | `--cache-size` | `2048` | Max pre-rendered HTML pages kept in LRU memory cache |
 | `--scan-interval` | `5s` | Background incremental mtime/size refresh interval (`0` disables) |
-| `--exclude` | `private,diary,.obsidian,.git,.llmwiki,node_modules` | Repeatable directory/segment exclusions |
+| `--exclude` | `private,diary,.obsidian,.git,.llmwiki,node_modules` | Repeatable directory/segment exclusions (files/folders starting with `.` or `_` are always skipped) |
 
 ## Endpoints
 
