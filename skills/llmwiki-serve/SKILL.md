@@ -1,0 +1,36 @@
+---
+name: llmwiki-serve
+description: Serve, cross-compile, and deploy a lightweight single-binary Go web viewer (goldmark + LRU memory cache + SQLite FTS5 trigram search) for flat, hierarchical sub-wiki, or loose Markdown vaults. Use when the user wants to host, preview locally, cross-compile for Linux, or deploy their wiki/sub-wiki as a low-latency website (部署网站、本地预览、交叉编译服务器、托管知识库).
+---
+
+# llmwiki-serve
+
+Serve any Markdown vault or sub-wiki with sub-millisecond cached page delivery using the self-contained Go module in [scripts/kb-server](scripts/kb-server/main.go). Zero CGO, single executable, automatic incremental refresh, and built-in `private/` + `diary/` exclusion.
+
+## Workflows
+
+1. **Run locally (no pre-build step needed if `go` is installed, or run compiled binary)**:
+   ```bash
+   cd <skill-dir>/scripts/kb-server
+   go run . --root <wiki-dir> --addr 127.0.0.1:8787 --title "My Wiki"
+   ```
+   Or build once and run anywhere:
+   ```bash
+   go build -ldflags="-s -w" -o kb-server .
+   ./kb-server --root <wiki-dir> --addr 127.0.0.1:8787
+   ```
+   When started for live browser preview, delegate opening `http://127.0.0.1:<port>` to the browser subagent rather than probing with curl.
+
+2. **Cross-compile for a Linux server (`amd64` / `arm64`, zero CGO)**:
+   ```powershell
+   $env:GOOS = "linux"; $env:GOARCH = "amd64"
+   go build -ldflags="-s -w" -o kb-server-linux .
+   ```
+   Copy the single `kb-server-linux` binary onto the server alongside your synced vault (e.g. `Ficus-KB/wiki`).
+
+3. **Run in production**:
+   - Start with `--addr 127.0.0.1:8787` behind Caddy or Nginx (automatic HTTPS + compression), or directly on `--addr 0.0.0.0:8787`.
+   - Use `--exclude` to hide sensitive folders (defaults already skip `private`, `diary`, `.obsidian`, `.git`, `.llmwiki`, `node_modules`).
+   - Use `--scan-interval 5s` (default) so Git/Nutstore sync changes appear within seconds without restarting.
+
+See [REFERENCE.md](REFERENCE.md) for all CLI flags, HTTP endpoints, `systemd` unit, and Caddy reverse-proxy config.
