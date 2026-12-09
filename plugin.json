@@ -1,0 +1,18 @@
+{
+  "name": "wiki-skills",
+  "displayName": "Wiki Knowledge Compiler",
+  "version": "2.0.0",
+  "description": "Agent-first OKF v0.3 knowledge compiler plugin inspired by Google Knowledge Compiler: ingest mixed files with placement routing, distill sessions, BM25 query, write-correctness sweeps, OKF lint, 2D/3D graph viewer, pattern sharing, skill evolution, and a single-binary Go web server.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Philoallandatru",
+    "url": "https://github.com/Philoallandatru"
+  },
+  "homepage": "https://github.com/Philoallandatru/wiki-skills",
+  "repository": "https://github.com/Philoallandatru/wiki-skills",
+  "suggestedPrompts": [
+    "Ingest documents into my knowledge vault with placement routing and overlap checks",
+    "Distill what we learned and decided in this session into atomic wiki notes",
+    "Audit my vault for OKF v0.3 compliance, broken links, or preview it in kb-server"
+  ]
+}

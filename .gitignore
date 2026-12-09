@@ -1,7 +1,9 @@
 __pycache__/
 *.py[cod]
+.pytest_cache/
 *.exe
-kb-server-linux
+kb-server-linux*
 **/scripts/kb-server/kb-server
+*.html
 .DS_Store
 Thumbs.db
