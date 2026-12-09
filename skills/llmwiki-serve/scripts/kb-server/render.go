@@ -20,61 +20,315 @@ import (
 var (
 	wikiLinkRe = regexp.MustCompile(`\[\[([^\]]+)\]\]`)
 	mdLinkRe   = regexp.MustCompile(`(!?\[[^\]]*\])\(([^)\s]+)\)`)
+	calloutRe  = regexp.MustCompile(`(?is)^<p>\[!(note|info|tip|hint|important|abstract|summary|tldr|warning|caution|danger|bug|error|example|question|faq|todo|quote|cite)\]([+-])?(?:[ \t]+(.*?))?(?:\n|</p>)`)
 	mdEngine   = goldmark.New(
-		goldmark.WithExtensions(extension.GFM),
+		goldmark.WithExtensions(
+			extension.GFM,
+			extension.Footnote,
+			extension.DefinitionList,
+		),
 		goldmark.WithParserOptions(parser.WithAutoHeadingID()),
 		goldmark.WithRendererOptions(gmhtml.WithUnsafe()),
 	)
 )
 
+func mathBlockHTML(expr string) string {
+	return `<div class="math-block" data-math="` + html.EscapeString(strings.TrimSpace(expr)) + `"></div>`
+}
+
+func mathInlineHTML(expr string) string {
+	return `<span class="math-inline" data-math="` + html.EscapeString(strings.TrimSpace(expr)) + `"></span>`
+}
+
+func isASCIIAlnum(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func findBacktickSpanEnd(s string, start int) int {
+	n := len(s)
+	ticks := 0
+	for start+ticks < n && s[start+ticks] == '`' {
+		ticks++
+	}
+	i := start + ticks
+	for i < n {
+		if s[i] == '`' {
+			run := 0
+			for i+run < n && s[i+run] == '`' {
+				run++
+			}
+			if run == ticks {
+				return i + run
+			}
+			i += run
+			continue
+		}
+		i++
+	}
+	return -1
+}
+
+func findMathCloseDelim(s string, from int, delim string) int {
+	n := len(s)
+	dl := len(delim)
+	for i := from; i+dl <= n; i++ {
+		if s[i:i+dl] == delim {
+			bs := 0
+			for j := i - 1; j >= 0 && s[j] == '\\'; j-- {
+				bs++
+			}
+			if bs%2 == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func findInlineDollarClose(s string, openEnd int) int {
+	n := len(s)
+	for i := openEnd; i < n; i++ {
+		if s[i] == '`' {
+			return -1
+		}
+		if s[i] == '$' {
+			bs := 0
+			for j := i - 1; j >= 0 && s[j] == '\\'; j-- {
+				bs++
+			}
+			if bs%2 == 1 {
+				continue
+			}
+			prev := s[i-1]
+			if prev == ' ' || prev == '\t' || prev == '$' {
+				continue
+			}
+			if i+1 < n {
+				next := s[i+1]
+				if isASCIIAlnum(next) || next == '$' {
+					continue
+				}
+			}
+			return i
+		}
+	}
+	return -1
+}
+
 func preprocessMarkdown(body []byte, currentDir string, store *Store) string {
 	lines := strings.Split(strings.ReplaceAll(string(body), "\r\n", "\n"), "\n")
+	var out []string
+
 	inFence := false
 	fenceMarker := ""
+	fenceIsMath := false
+	var mathBuf []string
 
-	for i, line := range lines {
+	inDisplayBlock := false
+	displayClose := ""
+
+	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
+
+		if inDisplayBlock {
+			if displayClose == "$$" && (trimmed == "$$" || strings.HasSuffix(trimmed, "$$")) {
+				if trimmed != "$$" {
+					before := strings.TrimSuffix(trimmed, "$$")
+					if strings.TrimSpace(before) != "" {
+						mathBuf = append(mathBuf, before)
+					}
+				}
+				out = append(out, "", mathBlockHTML(strings.Join(mathBuf, "\n")), "")
+				mathBuf = nil
+				inDisplayBlock = false
+				displayClose = ""
+				continue
+			}
+			if displayClose == `\]` && (trimmed == `\]` || strings.HasSuffix(trimmed, `\]`)) {
+				if trimmed != `\]` {
+					before := strings.TrimSuffix(trimmed, `\]`)
+					if strings.TrimSpace(before) != "" {
+						mathBuf = append(mathBuf, before)
+					}
+				}
+				out = append(out, "", mathBlockHTML(strings.Join(mathBuf, "\n")), "")
+				mathBuf = nil
+				inDisplayBlock = false
+				displayClose = ""
+				continue
+			}
+			mathBuf = append(mathBuf, line)
+			continue
+		}
+
 		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
 			marker := trimmed[:3]
 			if !inFence {
+				lang := strings.ToLower(strings.TrimSpace(trimmed[3:]))
+				if lang == "math" || lang == "latex" || lang == "katex" {
+					inFence = true
+					fenceMarker = marker
+					fenceIsMath = true
+					mathBuf = nil
+					continue
+				}
 				inFence = true
 				fenceMarker = marker
-			} else if marker == fenceMarker {
+				fenceIsMath = false
+				out = append(out, line)
+				continue
+			} else if marker == fenceMarker && strings.TrimSpace(trimmed[3:]) == "" {
+				if fenceIsMath {
+					out = append(out, "", mathBlockHTML(strings.Join(mathBuf, "\n")), "")
+					mathBuf = nil
+				} else {
+					out = append(out, line)
+				}
 				inFence = false
 				fenceMarker = ""
+				fenceIsMath = false
+				continue
+			}
+		}
+
+		if inFence {
+			if fenceIsMath {
+				mathBuf = append(mathBuf, line)
+			} else {
+				out = append(out, line)
 			}
 			continue
 		}
-		if inFence {
+
+		// Multi-line $$ block
+		if strings.HasPrefix(trimmed, "$$") {
+			rest := trimmed[2:]
+			if idx := strings.Index(rest, "$$"); idx >= 0 {
+				after := strings.TrimSpace(rest[idx+2:])
+				if after == "" {
+					out = append(out, "", mathBlockHTML(rest[:idx]), "")
+					continue
+				}
+			} else {
+				inDisplayBlock = true
+				displayClose = "$$"
+				mathBuf = nil
+				if strings.TrimSpace(rest) != "" {
+					mathBuf = append(mathBuf, rest)
+				}
+				continue
+			}
+		}
+
+		// Multi-line \[ block
+		if trimmed == `\[` || (strings.HasPrefix(trimmed, `\[`) && !strings.Contains(trimmed[2:], `\]`)) {
+			inDisplayBlock = true
+			displayClose = `\]`
+			mathBuf = nil
+			rest := strings.TrimSpace(trimmed[2:])
+			if rest != "" {
+				mathBuf = append(mathBuf, rest)
+			}
 			continue
 		}
-		lines[i] = rewriteInlineLine(line, currentDir, store)
+
+		out = append(out, rewriteInlineLine(line, currentDir, store))
 	}
-	return strings.Join(lines, "\n")
+
+	// Unclosed block fallback: preserve raw content safely
+	if len(mathBuf) > 0 {
+		out = append(out, mathBlockHTML(strings.Join(mathBuf, "\n")))
+	}
+	return strings.Join(out, "\n")
 }
 
 func rewriteInlineLine(line, currentDir string, store *Store) string {
-	var out strings.Builder
-	i := 0
-	for i < len(line) {
-		tick := strings.IndexByte(line[i:], '`')
-		if tick < 0 {
-			out.WriteString(rewriteSegment(line[i:], currentDir, store))
-			break
-		}
-		if tick > 0 {
-			out.WriteString(rewriteSegment(line[i:i+tick], currentDir, store))
-		}
-		start := i + tick
-		endRel := strings.IndexByte(line[start+1:], '`')
-		if endRel < 0 {
-			out.WriteString(line[start:])
-			break
-		}
-		end := start + 1 + endRel + 1
-		out.WriteString(line[start:end])
-		i = end
+	trimmed := strings.TrimSpace(line)
+	if strings.HasPrefix(trimmed, `\[`) && strings.HasSuffix(trimmed, `\]`) && len(trimmed) > 4 {
+		return mathBlockHTML(trimmed[2 : len(trimmed)-2])
 	}
+
+	var out strings.Builder
+	segStart := 0
+	flushSeg := func(end int) {
+		if end > segStart {
+			out.WriteString(rewriteSegment(line[segStart:end], currentDir, store))
+		}
+	}
+
+	i := 0
+	n := len(line)
+	for i < n {
+		if line[i] == '`' {
+			end := findBacktickSpanEnd(line, i)
+			if end < 0 {
+				break
+			}
+			flushSeg(i)
+			out.WriteString(line[i:end])
+			i = end
+			segStart = i
+			continue
+		}
+
+		// Escaped dollar or backslash sequence
+		if line[i] == '\\' && i+1 < n {
+			next := line[i+1]
+			if next == '(' {
+				if closeIdx := findMathCloseDelim(line, i+2, `\)`); closeIdx >= 0 {
+					flushSeg(i)
+					out.WriteString(mathInlineHTML(line[i+2 : closeIdx]))
+					i = closeIdx + 2
+					segStart = i
+					continue
+				}
+			} else if next == '[' {
+				if closeIdx := findMathCloseDelim(line, i+2, `\]`); closeIdx >= 0 {
+					flushSeg(i)
+					out.WriteString(mathBlockHTML(line[i+2 : closeIdx]))
+					i = closeIdx + 2
+					segStart = i
+					continue
+				}
+			} else if next == '$' {
+				i += 2
+				continue
+			}
+			i++
+			continue
+		}
+
+		// Inline $$...$$
+		if i+1 < n && line[i] == '$' && line[i+1] == '$' {
+			if closeIdx := findMathCloseDelim(line, i+2, "$$"); closeIdx >= 0 {
+				expr := strings.TrimSpace(line[i+2 : closeIdx])
+				if expr != "" {
+					flushSeg(i)
+					out.WriteString(mathInlineHTML(expr))
+					i = closeIdx + 2
+					segStart = i
+					continue
+				}
+			}
+			i += 2
+			continue
+		}
+
+		// Inline $...$
+		if line[i] == '$' {
+			if i+1 < n && line[i+1] != ' ' && line[i+1] != '\t' && line[i+1] != '$' {
+				if closeIdx := findInlineDollarClose(line, i+1); closeIdx > i+1 {
+					flushSeg(i)
+					out.WriteString(mathInlineHTML(line[i+1 : closeIdx]))
+					i = closeIdx + 1
+					segStart = i
+					continue
+				}
+			}
+		}
+		i++
+	}
+	flushSeg(n)
 	return out.String()
 }
 
@@ -121,6 +375,123 @@ func rewriteSegment(seg, currentDir string, store *Store) string {
 	return seg
 }
 
+type calloutSpec struct {
+	Kind  string
+	Label string
+	Icon  string
+}
+
+func lookupCalloutSpec(rawType string) calloutSpec {
+	switch strings.ToLower(rawType) {
+	case "tip", "hint":
+		return calloutSpec{"tip", "提示", `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6M10 22h4"/></svg>`}
+	case "important", "abstract", "summary", "tldr":
+		return calloutSpec{"important", "要点", `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l2.4 7.2H22l-6 4.6 2.3 7.2L12 16.5 5.7 21 8 13.8 2 9.2h7.6Z"/></svg>`}
+	case "warning", "caution":
+		return calloutSpec{"warning", "注意", `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4M12 17h.01"/></svg>`}
+	case "danger", "bug", "error":
+		return calloutSpec{"danger", "警告", `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m15 9-6 6M9 9l6 6"/></svg>`}
+	case "example":
+		return calloutSpec{"example", "示例", `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>`}
+	case "question", "faq", "todo":
+		return calloutSpec{"question", "问题", `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></svg>`}
+	case "quote", "cite":
+		return calloutSpec{"quote", "引用", `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 21c3 0 7-1 7-8V5c0-1.25-.756-2.017-2-2H4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2 1 0 1 0 1 1v1c0 1-1 2-2 2s-1 .008-1 1.031V20c0 1 0 1 1 1z"/><path d="M15 21c3 0 7-1 7-8V5c0-1.25-.757-2.017-2-2h-4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2h.75c0 2.25.25 4-2.75 4v3c0 1 0 1 1 1z"/></svg>`}
+	default:
+		return calloutSpec{"note", "说明", `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>`}
+	}
+}
+
+func transformCallouts(bodyHTML string) string {
+	const openTag = "<blockquote>"
+	const closeTag = "</blockquote>"
+	var out strings.Builder
+	pos := 0
+	for {
+		idx := strings.Index(bodyHTML[pos:], openTag)
+		if idx < 0 {
+			out.WriteString(bodyHTML[pos:])
+			break
+		}
+		absStart := pos + idx
+		out.WriteString(bodyHTML[pos:absStart])
+
+		// Find matching </blockquote> counting nested blockquotes
+		depth := 1
+		scan := absStart + len(openTag)
+		endPos := -1
+		for scan < len(bodyHTML) {
+			nextOpen := strings.Index(bodyHTML[scan:], openTag)
+			nextClose := strings.Index(bodyHTML[scan:], closeTag)
+			if nextClose < 0 {
+				break
+			}
+			if nextOpen >= 0 && nextOpen < nextClose {
+				depth++
+				scan += nextOpen + len(openTag)
+				continue
+			}
+			depth--
+			if depth == 0 {
+				endPos = scan + nextClose
+				break
+			}
+			scan += nextClose + len(closeTag)
+		}
+		if endPos < 0 {
+			out.WriteString(bodyHTML[absStart:])
+			break
+		}
+
+		inner := bodyHTML[absStart+len(openTag) : endPos]
+		trimmed := strings.TrimSpace(inner)
+		m := calloutRe.FindStringSubmatchIndex(trimmed)
+		if m == nil {
+			out.WriteString(openTag)
+			out.WriteString(transformCallouts(inner))
+			out.WriteString(closeTag)
+			pos = endPos + len(closeTag)
+			continue
+		}
+
+		rawType := trimmed[m[2]:m[3]]
+		fold := ""
+		if m[4] >= 0 {
+			fold = trimmed[m[4]:m[5]]
+		}
+		customTitle := ""
+		if m[6] >= 0 {
+			customTitle = strings.TrimSpace(trimmed[m[6]:m[7]])
+		}
+		spec := lookupCalloutSpec(rawType)
+		title := customTitle
+		if title == "" {
+			title = spec.Label
+		}
+
+		matchedStr := trimmed[:m[1]]
+		rest := trimmed[m[1]:]
+		if !strings.HasSuffix(matchedStr, "</p>") && rest != "" {
+			rest = "<p>" + rest
+		}
+		rest = transformCallouts(rest)
+
+		if fold == "-" || fold == "+" {
+			openAttr := ""
+			if fold == "+" {
+				openAttr = " open"
+			}
+			out.WriteString(fmt.Sprintf(`<details class="callout callout-%s"%s><summary class="callout-title"><span class="co-ico">%s</span><span>%s</span>%s</summary><div class="callout-body">%s</div></details>`,
+				spec.Kind, openAttr, spec.Icon, title, svgChevron, rest))
+		} else {
+			out.WriteString(fmt.Sprintf(`<div class="callout callout-%s"><div class="callout-title"><span class="co-ico">%s</span><span>%s</span></div><div class="callout-body">%s</div></div>`,
+				spec.Kind, spec.Icon, title, rest))
+		}
+		pos = endPos + len(closeTag)
+	}
+	return out.String()
+}
+
 func countReadableUnits(body []byte) (units int, minutes int) {
 	s := string(body)
 	inWord := false
@@ -158,24 +529,30 @@ func RenderMarkdownPage(siteTitle string, doc *DocMeta, raw []byte, store *Store
 	if err := mdEngine.Convert([]byte(pre), &rendered); err != nil {
 		return nil, err
 	}
-	bodyHTML := rendered.String()
+	bodyHTML := transformCallouts(rendered.String())
 	hasMermaid := strings.Contains(bodyHTML, `class="language-mermaid"`)
+	hasGraphviz := strings.Contains(bodyHTML, `class="language-dot"`) || strings.Contains(bodyHTML, `class="language-graphviz"`)
+	hasSVGCode := strings.Contains(bodyHTML, `class="language-svg"`)
+	hasMath := strings.Contains(bodyHTML, `class="math-block"`) || strings.Contains(bodyHTML, `class="math-inline"`)
 	showDesc := doc.Description != "" && !bodyStartsWithDesc(body, doc.Description)
 	units, mins := countReadableUnits(body)
 	prevDoc, nextDoc := store.Neighbors(doc.RelPath)
 	return renderShell(shellInput{
-		SiteTitle:  siteTitle,
-		Doc:        doc,
-		ShowDesc:   showDesc,
-		BodyHTML:   bodyHTML,
-		Tree:       store.Tree(),
-		Backlinks:  store.Backlinks(doc.RelPath),
-		PrevDoc:    prevDoc,
-		NextDoc:    nextDoc,
-		TotalDocs:  store.DocCount(),
-		HasMermaid: hasMermaid,
-		WordCount:  units,
-		ReadMins:   mins,
+		SiteTitle:   siteTitle,
+		Doc:         doc,
+		ShowDesc:    showDesc,
+		BodyHTML:    bodyHTML,
+		Tree:        store.Tree(),
+		Backlinks:   store.Backlinks(doc.RelPath),
+		PrevDoc:     prevDoc,
+		NextDoc:     nextDoc,
+		TotalDocs:   store.DocCount(),
+		HasMermaid:  hasMermaid,
+		HasGraphviz: hasGraphviz,
+		HasSVGCode:  hasSVGCode,
+		HasMath:     hasMath,
+		WordCount:   units,
+		ReadMins:    mins,
 	}), nil
 }
 
@@ -201,21 +578,25 @@ const (
 	svgDoc     = `<svg class="doc-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/></svg>`
 	svgFolder  = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>`
 	svgUp      = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg>`
+	svgLayout  = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18M15 3v18"/></svg>`
 )
 
 type shellInput struct {
-	SiteTitle  string
-	Doc        *DocMeta
-	ShowDesc   bool
-	BodyHTML   string
-	Tree       *TreeNode
-	Backlinks  []*DocMeta
-	PrevDoc    *DocMeta
-	NextDoc    *DocMeta
-	TotalDocs  int
-	HasMermaid bool
-	WordCount  int
-	ReadMins   int
+	SiteTitle   string
+	Doc         *DocMeta
+	ShowDesc    bool
+	BodyHTML    string
+	Tree        *TreeNode
+	Backlinks   []*DocMeta
+	PrevDoc     *DocMeta
+	NextDoc     *DocMeta
+	TotalDocs   int
+	HasMermaid  bool
+	HasGraphviz bool
+	HasSVGCode  bool
+	HasMath     bool
+	WordCount   int
+	ReadMins    int
 }
 
 func renderSidebar(node *TreeNode, currentRel string, depth int) string {
@@ -365,46 +746,265 @@ func renderShell(in shellInput) []byte {
 		}
 	}
 
-	mermaidScript := ""
-	if in.HasMermaid {
-		mermaidScript = `<script type="module">
-import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+	katexHead := ""
+	var extraScripts strings.Builder
+	if in.HasMath {
+		katexHead = `<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">`
+		extraScripts.WriteString(`<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
+<script>
+window.addEventListener('DOMContentLoaded', () => {
+  function renderAllMath() {
+    const blocks = document.querySelectorAll('.math-block[data-math]');
+    const inlines = document.querySelectorAll('.math-inline[data-math]');
+    if (!window.katex) {
+      blocks.forEach(el => { el.classList.add('math-fallback'); el.textContent = el.dataset.math; });
+      inlines.forEach(el => { el.classList.add('math-fallback'); el.textContent = el.dataset.math; });
+      return;
+    }
+    inlines.forEach(el => {
+      try {
+        window.katex.render(el.dataset.math, el, { displayMode: false, throwOnError: false, strict: false });
+      } catch {
+        el.textContent = el.dataset.math;
+      }
+    });
+    blocks.forEach(el => {
+      const src = el.dataset.math || '';
+      const inner = document.createElement('div');
+      inner.className = 'math-render';
+      try {
+        window.katex.render(src, inner, { displayMode: true, throwOnError: false, strict: false });
+      } catch {
+        inner.textContent = src;
+      }
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'math-copy';
+      btn.textContent = '复制 LaTeX';
+      btn.addEventListener('click', async () => {
+        await navigator.clipboard.writeText(src);
+        btn.textContent = '已复制 ✓';
+        setTimeout(() => { btn.textContent = '复制 LaTeX'; }, 1400);
+      });
+      el.replaceChildren(inner, btn);
+    });
+  }
+  if (window.katex) renderAllMath();
+  else window.addEventListener('load', renderAllMath, { once: true });
+});
+</script>`)
+	}
+
+	if in.HasMermaid || in.HasGraphviz || in.HasSVGCode {
+		hasMmdStr := "false"
+		if in.HasMermaid {
+			hasMmdStr = "true"
+		}
+		hasDotStr := "false"
+		if in.HasGraphviz {
+			hasDotStr = "true"
+		}
+		hasSvgStr := "false"
+		if in.HasSVGCode {
+			hasSvgStr = "true"
+		}
+		extraScripts.WriteString(`<script type="module">
 const darkThemes = new Set(['obsidian', 'midnight', 'plum']);
 function curIsDark() {
   const t = document.documentElement.dataset.theme || 'auto';
   if (t === 'auto') return matchMedia('(prefers-color-scheme: dark)').matches;
   return darkThemes.has(t);
 }
-const blocks = [];
-document.querySelectorAll('pre > code.language-mermaid').forEach(el => {
-  const div = document.createElement('div');
-  div.className = 'mermaid';
-  div.dataset.src = el.textContent;
-  div.textContent = el.textContent;
-  el.parentElement.replaceWith(div);
-  blocks.push(div);
-});
-async function renderMermaid() {
-  mermaid.initialize({ startOnLoad: false, theme: curIsDark() ? 'dark' : 'neutral' });
-  for (const b of blocks) {
-    b.removeAttribute('data-processed');
-    b.textContent = b.dataset.src;
-  }
-  await mermaid.run({ nodes: blocks });
+function detectMermaidKind(src) {
+  const first = (src.trim().split('\n')[0] || '').trim().toLowerCase();
+  if (first.startsWith('flowchart') || first.startsWith('graph')) return 'MERMAID · FLOWCHART';
+  if (first.startsWith('sequencediagram')) return 'MERMAID · SEQUENCE';
+  if (first.startsWith('classdiagram')) return 'MERMAID · CLASS';
+  if (first.startsWith('statediagram')) return 'MERMAID · STATE';
+  if (first.startsWith('erdiagram')) return 'MERMAID · ER';
+  if (first.startsWith('gantt')) return 'MERMAID · GANTT';
+  if (first.startsWith('mindmap')) return 'MERMAID · MINDMAP';
+  if (first.startsWith('timeline')) return 'MERMAID · TIMELINE';
+  return 'MERMAID · DIAGRAM';
 }
-renderMermaid();
-window.addEventListener('kb-theme-change', () => renderMermaid());
-</script>`
+function createDiagramStage(preEl, label, src) {
+  const stage = document.createElement('div');
+  stage.className = 'diagram-stage';
+  stage.dataset.zoom = '1';
+
+  const bar = document.createElement('div');
+  bar.className = 'diagram-bar';
+  const badge = document.createElement('span');
+  badge.className = 'diagram-badge';
+  badge.textContent = label;
+
+  const actions = document.createElement('div');
+  actions.className = 'diagram-actions';
+
+  const mkBtn = (txt, title) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'dg-btn';
+    b.textContent = txt;
+    if (title) b.title = title;
+    return b;
+  };
+  const bOut = mkBtn('−', '缩小');
+  const bReset = mkBtn('100%', '重置缩放');
+  const bIn = mkBtn('+', '放大');
+  const bFull = mkBtn('全屏', '全屏查看与拖拽缩放');
+  const bSrc = mkBtn('源码', '查看/隐藏源码');
+  const bCopy = mkBtn('复制', '复制源码');
+  const bSvg = mkBtn('SVG', '下载 SVG 矢量图');
+  actions.append(bOut, bReset, bIn, bFull, bSrc, bCopy, bSvg);
+  bar.append(badge, actions);
+
+  const canvas = document.createElement('div');
+  canvas.className = 'diagram-canvas';
+  const inner = document.createElement('div');
+  inner.className = 'diagram-inner';
+  canvas.appendChild(inner);
+
+  const srcBox = document.createElement('pre');
+  srcBox.className = 'diagram-source';
+  srcBox.hidden = true;
+  const srcCode = document.createElement('code');
+  srcCode.textContent = src;
+  srcBox.appendChild(srcCode);
+
+  stage.append(bar, canvas, srcBox);
+  preEl.replaceWith(stage);
+
+  function setZoom(z) {
+    const clamped = Math.min(2.6, Math.max(0.45, Math.round(z * 100) / 100));
+    stage.dataset.zoom = String(clamped);
+    inner.style.transform = clamped === 1 ? '' : 'scale(' + clamped + ')';
+    bReset.textContent = Math.round(clamped * 100) + '%';
+  }
+  bOut.addEventListener('click', () => setZoom(parseFloat(stage.dataset.zoom) - 0.15));
+  bIn.addEventListener('click', () => setZoom(parseFloat(stage.dataset.zoom) + 0.15));
+  bReset.addEventListener('click', () => setZoom(1));
+  bSrc.addEventListener('click', () => {
+    srcBox.hidden = !srcBox.hidden;
+    bSrc.classList.toggle('active', !srcBox.hidden);
+  });
+  bCopy.addEventListener('click', async () => {
+    await navigator.clipboard.writeText(src);
+    bCopy.textContent = '已复制';
+    setTimeout(() => { bCopy.textContent = '复制'; }, 1400);
+  });
+  bSvg.addEventListener('click', () => {
+    const svg = inner.querySelector('svg');
+    if (!svg) return;
+    const xml = new XMLSerializer().serializeToString(svg);
+    const blob = new Blob([xml], { type: 'image/svg+xml;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'diagram.svg';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  });
+  bFull.addEventListener('click', () => {
+    const svg = inner.querySelector('svg');
+    if (svg && window.__kbOpenLightboxSVG) {
+      window.__kbOpenLightboxSVG(svg, label);
+    }
+  });
+  return { stage, inner, src };
+}
+
+async function bootDiagrams() {
+  if (` + hasMmdStr + `) {
+    const mmdEls = Array.from(document.querySelectorAll('article pre > code.language-mermaid'));
+    if (mmdEls.length) {
+      const stages = mmdEls.map(codeEl => createDiagramStage(codeEl.parentElement, detectMermaidKind(codeEl.textContent), codeEl.textContent));
+      try {
+        const { default: mermaid } = await import('https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs');
+        let seq = 0;
+        const renderMermaids = async () => {
+          mermaid.initialize({ startOnLoad: false, theme: curIsDark() ? 'dark' : 'neutral', securityLevel: 'loose' });
+          for (const st of stages) {
+            try {
+              const id = 'mmd-' + (++seq) + '-' + Date.now();
+              const { svg } = await mermaid.render(id, st.src);
+              st.inner.innerHTML = svg;
+              const svgEl = st.inner.querySelector('svg');
+              if (svgEl) {
+                const vb = svgEl.viewBox && svgEl.viewBox.baseVal;
+                const w = vb && vb.width ? vb.width : 0;
+                svgEl.style.width = w > 0 ? Math.round(Math.max(w, 460)) + 'px' : '100%';
+                svgEl.style.maxWidth = '100%';
+                svgEl.style.height = 'auto';
+              }
+            } catch (err) {
+              st.inner.innerHTML = '<div class="diagram-error">Mermaid 渲染失败：' + String(err?.message || err) + '</div>';
+              st.stage.querySelector('.diagram-source').hidden = false;
+            }
+          }
+        };
+        await renderMermaids();
+        window.addEventListener('kb-theme-change', renderMermaids);
+      } catch (err) {
+        stages.forEach(st => {
+          st.inner.innerHTML = '<div class="diagram-error">Mermaid 加载失败（可点击「源码」查看原始内容）</div>';
+          st.stage.querySelector('.diagram-source').hidden = false;
+        });
+      }
+    }
+  }
+  if (` + hasDotStr + `) {
+    const dotEls = Array.from(document.querySelectorAll('article pre > code.language-dot, article pre > code.language-graphviz'));
+    if (dotEls.length) {
+      const stages = dotEls.map(codeEl => createDiagramStage(codeEl.parentElement, 'GRAPHVIZ · DOT', codeEl.textContent));
+      try {
+        const vizMod = await import('https://cdn.jsdelivr.net/npm/@viz-js/viz@3/+esm');
+        const viz = await vizMod.instance();
+        for (const st of stages) {
+          try {
+            const svgEl = viz.renderSVGElement(st.src);
+            st.inner.replaceChildren(svgEl);
+          } catch (err) {
+            st.inner.innerHTML = '<div class="diagram-error">Graphviz 渲染失败：' + String(err?.message || err) + '</div>';
+            st.stage.querySelector('.diagram-source').hidden = false;
+          }
+        }
+      } catch {
+        stages.forEach(st => {
+          st.inner.innerHTML = '<div class="diagram-error">Graphviz 模块加载失败（可点击「源码」查看原始内容）</div>';
+          st.stage.querySelector('.diagram-source').hidden = false;
+        });
+      }
+    }
+  }
+  if (` + hasSvgStr + `) {
+    document.querySelectorAll('article pre > code.language-svg').forEach(codeEl => {
+      const src = codeEl.textContent;
+      const st = createDiagramStage(codeEl.parentElement, 'SVG · VECTOR', src);
+      const doc = new DOMParser().parseFromString(src, 'image/svg+xml');
+      const svg = doc.documentElement;
+      if (svg && svg.nodeName.toLowerCase() === 'svg' && !doc.querySelector('parsererror')) {
+        st.inner.replaceChildren(document.importNode(svg, true));
+      } else {
+        st.inner.innerHTML = '<div class="diagram-error">SVG 解析失败</div>';
+        st.stage.querySelector('.diagram-source').hidden = false;
+      }
+    });
+  }
+}
+bootDiagrams();
+</script>`)
 	}
 
 	repl := strings.NewReplacer(
 		"{{TITLE}}", html.EscapeString(title),
+		"{{KATEX_HEAD}}", katexHead,
 		"{{SVG_MENU}}", svgMenu,
 		"{{SVG_LEAF}}", svgLeaf,
 		"{{SITE_TITLE}}", html.EscapeString(in.SiteTitle),
 		"{{TOTAL_DOCS}}", fmt.Sprintf("%d", in.TotalDocs),
 		"{{BREADCRUMBS}}", renderBreadcrumbs(in.SiteTitle, relPath),
 		"{{SVG_SEARCH}}", svgSearch,
+		"{{SVG_LAYOUT}}", svgLayout,
 		"{{SVG_UP}}", svgUp,
 		"{{SIDEBAR}}", renderSidebar(in.Tree, relPath, 0),
 		"{{META_BAR}}", metaBarHTML,
@@ -412,7 +1012,7 @@ window.addEventListener('kb-theme-change', () => renderMermaid());
 		"{{BODY_HTML}}", in.BodyHTML,
 		"{{BACKLINKS}}", renderBacklinksHTML(in.Backlinks),
 		"{{PAGER}}", renderPagerHTML(in.PrevDoc, in.NextDoc),
-		"{{MERMAID_SCRIPT}}", mermaidScript,
+		"{{EXTRA_SCRIPTS}}", extraScripts.String(),
 	)
 	return []byte(repl.Replace(pageShellTemplate))
 }
@@ -493,7 +1093,6 @@ func renderDirPage(siteTitle, rel, abs string, store *Store) []byte {
 		}
 	}
 
-	// Include non-markdown files (e.g. HTML handbooks, PDFs, images) if present on disk
 	if entries, err := os.ReadDir(abs); err == nil {
 		var assets []string
 		for _, e := range entries {
@@ -531,6 +1130,7 @@ const pageShellTemplate = `<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{TITLE}}</title>
+{{KATEX_HEAD}}
 <script>
 (() => {
   const legacy = { light: 'washi', dark: 'obsidian' };
@@ -539,6 +1139,18 @@ const pageShellTemplate = `<!DOCTYPE html>
   if (legacy[saved]) saved = legacy[saved];
   if (!valid.has(saved)) saved = 'auto';
   document.documentElement.dataset.theme = saved;
+
+  try {
+    const rawL = localStorage.getItem('kb-layout');
+    if (rawL) {
+      const l = JSON.parse(rawL);
+      if (['narrow','normal','wide'].includes(l.width)) document.documentElement.dataset.width = l.width;
+      if (['sm','md','lg'].includes(l.font)) document.documentElement.dataset.font = l.font;
+      if (['sans','serif'].includes(l.family)) document.documentElement.dataset.family = l.family;
+      if (['open','collapsed'].includes(l.sidebar)) document.documentElement.dataset.sidebar = l.sidebar;
+      if (['open','hidden'].includes(l.toc)) document.documentElement.dataset.toc = l.toc;
+    }
+  } catch {}
 })();
 </script>
 <style>
@@ -565,6 +1177,7 @@ const pageShellTemplate = `<!DOCTYPE html>
   --hover-tint:rgba(29,28,24,.045);
   --shadow-paper:0 1px 2px rgba(27,26,23,.04),0 10px 30px rgba(27,26,23,.045);
   --shadow-pop:0 12px 36px rgba(27,26,23,.14),0 2px 8px rgba(27,26,23,.06);
+  --syn-kw:#7c3aed;--syn-str:#0f766e;--syn-num:#b45309;--syn-com:#7c766c;--syn-fn:#1d4ed8;--syn-type:#9a3412;--syn-add:#15803d;--syn-del:#b91c1c;
 }
 :root[data-theme="porcelain"]{
   color-scheme:light;
@@ -588,6 +1201,7 @@ const pageShellTemplate = `<!DOCTYPE html>
   --hover-tint:rgba(24,32,44,.045);
   --shadow-paper:0 1px 2px rgba(15,23,42,.04),0 10px 30px rgba(15,23,42,.05);
   --shadow-pop:0 12px 36px rgba(15,23,42,.14),0 2px 8px rgba(15,23,42,.06);
+  --syn-kw:#7c3aed;--syn-str:#047857;--syn-num:#c2410c;--syn-com:#6b778c;--syn-fn:#1d4ed8;--syn-type:#0e7490;--syn-add:#15803d;--syn-del:#b91c1c;
 }
 :root[data-theme="sepia"]{
   color-scheme:light;
@@ -611,6 +1225,7 @@ const pageShellTemplate = `<!DOCTYPE html>
   --hover-tint:rgba(47,36,25,.05);
   --shadow-paper:0 1px 2px rgba(47,36,25,.04),0 10px 28px rgba(47,36,25,.06);
   --shadow-pop:0 12px 36px rgba(47,36,25,.16),0 2px 8px rgba(47,36,25,.08);
+  --syn-kw:#7e22ce;--syn-str:#15803d;--syn-num:#b45309;--syn-com:#8a755e;--syn-fn:#1d4ed8;--syn-type:#9a3412;--syn-add:#15803d;--syn-del:#b91c1c;
 }
 @media(prefers-color-scheme:dark){
   :root:not([data-theme]),
@@ -636,6 +1251,7 @@ const pageShellTemplate = `<!DOCTYPE html>
     --hover-tint:rgba(255,255,255,.05);
     --shadow-paper:0 1px 2px rgba(0,0,0,.3),0 12px 32px rgba(0,0,0,.28);
     --shadow-pop:0 16px 42px rgba(0,0,0,.52),0 2px 10px rgba(0,0,0,.3);
+    --syn-kw:#c084fc;--syn-str:#6ee7b7;--syn-num:#fbbf24;--syn-com:#7c857a;--syn-fn:#93c5fd;--syn-type:#fdba74;--syn-add:#86efac;--syn-del:#fca5a5;
   }
 }
 :root[data-theme="obsidian"]{
@@ -660,6 +1276,7 @@ const pageShellTemplate = `<!DOCTYPE html>
   --hover-tint:rgba(255,255,255,.05);
   --shadow-paper:0 1px 2px rgba(0,0,0,.3),0 12px 32px rgba(0,0,0,.28);
   --shadow-pop:0 16px 42px rgba(0,0,0,.52),0 2px 10px rgba(0,0,0,.3);
+  --syn-kw:#c084fc;--syn-str:#6ee7b7;--syn-num:#fbbf24;--syn-com:#7c857a;--syn-fn:#93c5fd;--syn-type:#fdba74;--syn-add:#86efac;--syn-del:#fca5a5;
 }
 :root[data-theme="midnight"]{
   color-scheme:dark;
@@ -683,6 +1300,7 @@ const pageShellTemplate = `<!DOCTYPE html>
   --hover-tint:rgba(255,255,255,.055);
   --shadow-paper:0 1px 2px rgba(0,0,0,.34),0 14px 36px rgba(0,0,0,.32);
   --shadow-pop:0 16px 42px rgba(0,0,0,.58),0 2px 10px rgba(0,0,0,.35);
+  --syn-kw:#bb9af7;--syn-str:#9ece6a;--syn-num:#ff9e64;--syn-com:#6b7892;--syn-fn:#7aa2f7;--syn-type:#7dcfff;--syn-add:#9ece6a;--syn-del:#f7768e;
 }
 :root[data-theme="plum"]{
   color-scheme:dark;
@@ -706,7 +1324,25 @@ const pageShellTemplate = `<!DOCTYPE html>
   --hover-tint:rgba(255,255,255,.055);
   --shadow-paper:0 1px 2px rgba(0,0,0,.34),0 14px 36px rgba(0,0,0,.32);
   --shadow-pop:0 16px 42px rgba(0,0,0,.58),0 2px 10px rgba(0,0,0,.35);
+  --syn-kw:#f472b6;--syn-str:#86efac;--syn-num:#fdba74;--syn-com:#7c6f91;--syn-fn:#a5b4fc;--syn-type:#67e8f9;--syn-add:#86efac;--syn-del:#fda4af;
 }
+
+:root{
+  --col-side:276px;
+  --col-toc:224px;
+  --paper-max:1020px;
+  --reader-font-size:15.5px;
+  --reader-font-family:"PingFang SC","Microsoft YaHei UI","Hiragino Sans GB","Noto Sans SC",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+}
+:root[data-width="narrow"]{--paper-max:840px}
+:root[data-width="normal"]{--paper-max:1020px}
+:root[data-width="wide"]{--paper-max:100%}
+:root[data-font="sm"]{--reader-font-size:14.5px}
+:root[data-font="md"]{--reader-font-size:15.5px}
+:root[data-font="lg"]{--reader-font-size:17px}
+:root[data-family="serif"]{--reader-font-family:Georgia,"Noto Serif SC","Songti SC","Source Han Serif SC","SimSun",serif}
+:root[data-sidebar="collapsed"]{--col-side:0px}
+:root[data-toc="hidden"]{--col-toc:0px}
 
 *{box-sizing:border-box}
 ::selection{background:var(--accent-soft);color:var(--accent)}
@@ -717,11 +1353,11 @@ const pageShellTemplate = `<!DOCTYPE html>
 html{scroll-behavior:smooth}
 body{
   margin:0;
-  font-family:"PingFang SC","Microsoft YaHei UI","Hiragino Sans GB","Noto Sans SC",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  font-family:var(--reader-font-family);
   background:var(--surface);
   color:var(--fg);
   line-height:1.76;
-  font-size:15.5px;
+  font-size:var(--reader-font-size);
   -webkit-font-smoothing:antialiased;
   transition:background-color .22s ease,color .22s ease;
 }
@@ -762,21 +1398,22 @@ body{
 .breadcrumb .crumb-cur{color:var(--fg);font-weight:500;overflow:hidden;text-overflow:ellipsis}
 
 .topbar-right{display:flex;align-items:center;gap:8px;flex-shrink:0;position:relative}
-.search-trigger{
-  display:inline-flex;align-items:center;gap:8px;height:34px;
+.search-trigger,.layout-trigger{
+  display:inline-flex;align-items:center;gap:7px;height:34px;
   padding:0 11px;border-radius:9px;
   background:var(--surface);border:1px solid var(--border);
-  color:var(--muted);font-size:13px;cursor:pointer;font-family:inherit;
+  color:var(--muted);font-size:12.5px;font-weight:500;cursor:pointer;font-family:inherit;
   transition:border-color .15s,color .15s,box-shadow .15s;
 }
-.search-trigger:hover{border-color:var(--border-strong);color:var(--fg);box-shadow:0 2px 8px rgba(0,0,0,.04)}
+.search-trigger:hover,.layout-trigger:hover{border-color:var(--border-strong);color:var(--fg);box-shadow:0 2px 8px rgba(0,0,0,.04)}
+.layout-trigger[aria-expanded="true"]{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
 .kbd{
   font-family:ui-monospace,Consolas,monospace;font-size:11px;
   padding:1px 5px;border-radius:4px;border:1px solid var(--border);
   background:var(--bg);color:var(--muted);
 }
 
-/* Theme Switcher Pill & Popover */
+/* Theme & Layout Popovers (Fixed outside topbar) */
 .theme-wrap{position:relative}
 .theme-trigger{
   display:inline-flex;align-items:center;gap:7px;height:34px;
@@ -794,13 +1431,15 @@ body{
 .theme-trigger .caret{color:var(--muted);transition:transform .16s ease}
 .theme-trigger[aria-expanded="true"] .caret{transform:rotate(180deg)}
 
-.theme-popover{
+.theme-popover,.layout-popover{
   position:fixed;right:20px;top:62px;width:308px;z-index:200;
-  padding:12px;border-radius:14px;
+  padding:13px;border-radius:14px;
   background:var(--surface);border:1px solid var(--border-strong);
   box-shadow:var(--shadow-pop);
 }
-.theme-popover[hidden]{display:none}
+.layout-popover{right:138px;width:316px}
+.theme-popover[hidden],.layout-popover[hidden]{display:none}
+@media(max-width:640px){.layout-popover{right:14px;width:min(316px,calc(100vw - 28px))}}
 
 .tp-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;padding:0 2px}
 .tp-title{font-size:12px;font-weight:700;color:var(--fg-heading);letter-spacing:.02em}
@@ -839,16 +1478,37 @@ body{
 .tp-check{font-size:12px;color:var(--accent);font-weight:700;opacity:0}
 .tp-opt.active .tp-check{opacity:1}
 
+.lp-row{display:flex;flex-direction:column;gap:6px;margin-bottom:11px}
+.lp-row:last-child{margin-bottom:0}
+.lp-label{display:flex;justify-content:space-between;align-items:center;font-size:11.5px;font-weight:600;color:var(--muted)}
+.lp-segs{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:4px;padding:3px;border-radius:9px;background:var(--bg);border:1px solid var(--border)}
+.lp-btn{
+  border:0;border-radius:7px;padding:5px 6px;background:transparent;color:var(--muted);
+  font-size:12px;font-weight:500;cursor:pointer;font-family:inherit;transition:all .14s;white-space:nowrap;
+}
+.lp-btn:hover{color:var(--fg)}
+.lp-btn.active{background:var(--surface);color:var(--accent);font-weight:600;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+.lp-toggles{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.lp-toggle{
+  display:flex;align-items:center;justify-content:space-between;gap:6px;
+  padding:7px 9px;border-radius:9px;border:1px solid var(--border);background:var(--bg);
+  color:var(--fg);font-size:12px;cursor:pointer;font-family:inherit;transition:all .14s;
+}
+.lp-toggle:hover{border-color:var(--border-strong)}
+.lp-toggle.active{background:var(--accent-soft);border-color:var(--accent);color:var(--accent);font-weight:600}
+
 /* 3-Column Open Layout */
-.layout{display:grid;grid-template-columns:276px minmax(0,1fr) 224px;width:100%;min-height:calc(100vh - 54px);align-items:start}
+.layout{display:grid;grid-template-columns:var(--col-side) minmax(0,1fr) var(--col-toc);width:100%;min-height:calc(100vh - 54px);align-items:start}
 
 /* Sidebar */
 aside.sidebar{
+  grid-column:1;
   position:sticky;top:54px;height:calc(100vh - 54px);
   overflow-y:auto;padding:16px 14px 32px;
   border-right:1px solid var(--border);
   background:var(--sidebar);
 }
+:root[data-sidebar="collapsed"] aside.sidebar{display:none}
 .side-search{
   display:flex;align-items:center;gap:6px;
   background:var(--surface);border:1px solid var(--border);border-radius:9px;
@@ -907,9 +1567,7 @@ aside.sidebar li a span{overflow:hidden;text-overflow:ellipsis;white-space:nowra
 .doc-ico{flex-shrink:0;opacity:.7}
 .nav-root-files li a{padding:5.5px 9px;font-weight:500;color:var(--fg)}
 aside.sidebar li a:hover{color:var(--fg);background:var(--hover-tint)}
-aside.sidebar li a.active{
-  color:var(--accent);background:var(--accent-soft);font-weight:600;
-}
+aside.sidebar li a.active{color:var(--accent);background:var(--accent-soft);font-weight:600}
 aside.sidebar li a.active::before{
   content:"";position:absolute;left:0;top:6px;bottom:6px;width:3px;
   border-radius:0 3px 3px 0;background:var(--accent);
@@ -920,17 +1578,14 @@ aside.sidebar li a.active::before{
 
 /* Main Open Reader Canvas */
 main.reader-wrap{
+  grid-column:2;
   padding:36px clamp(24px,5vw,64px) 84px;
   min-width:0;
   background:radial-gradient(960px 420px at 50% -140px,var(--bg-glow),transparent 70%),var(--surface);
 }
 .paper{
-  max-width:1020px;margin:0 auto;
-  background:transparent;
-  border:0;
-  border-radius:0;
-  padding:0;
-  box-shadow:none;
+  max-width:var(--paper-max);margin:0 auto;
+  background:transparent;border:0;border-radius:0;padding:0;box-shadow:none;
 }
 .doc-header-meta{
   display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;
@@ -951,7 +1606,7 @@ main.reader-wrap{
 }
 
 /* Article Typography */
-article{font-size:15.5px}
+article{font-size:var(--reader-font-size)}
 article h1,article h2,article h3,article h4{color:var(--fg-heading);scroll-margin-top:72px;position:relative}
 article > h1:first-child{margin-top:0;font-size:1.92rem;line-height:1.26;letter-spacing:-.025em;text-wrap:balance;margin-bottom:18px}
 article h1{font-size:1.58rem;line-height:1.32;letter-spacing:-.02em;margin:2.1rem 0 .85rem;text-wrap:balance}
@@ -983,9 +1638,130 @@ article blockquote{
   border-left:3px solid var(--accent);border-radius:0 10px 10px 0;color:var(--muted);
 }
 article blockquote p{margin:.3rem 0}
-article img{max-width:100%;border-radius:10px;border:1px solid var(--border);box-shadow:0 4px 16px rgba(0,0,0,.06)}
+article img{max-width:100%;border-radius:10px;border:1px solid var(--border);box-shadow:0 4px 16px rgba(0,0,0,.06);cursor:zoom-in;transition:transform .16s}
+article img:hover{transform:scale(1.004)}
 
-/* Code Blocks with Header Bar */
+/* Definition Lists & Footnotes */
+article dl{margin:1.1rem 0;border-left:2px solid var(--border-strong);padding-left:14px}
+article dt{font-weight:700;color:var(--fg-heading);margin-top:.7rem}
+article dd{margin:.2rem 0 .6rem 0;color:var(--muted)}
+.footnotes{margin-top:34px;padding-top:16px;border-top:1px dashed var(--border-strong);font-size:13.5px;color:var(--muted)}
+.footnotes ol{padding-left:1.4rem;margin:0}
+.footnotes li{margin:.4rem 0}
+.footnotes p{margin:.2rem 0}
+sup a.footnote-ref{font-size:.78em;font-weight:600;padding:0 3px;text-decoration:none}
+
+/* Callouts */
+.callout{
+  --co-color:var(--accent);
+  margin:1.25rem 0;border-radius:12px;
+  border:1px solid color-mix(in srgb,var(--co-color) 28%,var(--border));
+  background:color-mix(in srgb,var(--co-color) 7%,var(--bg));
+  overflow:hidden;
+}
+.callout-tip{--co-color:#0d9488}
+.callout-important{--co-color:#7c3aed}
+.callout-warning{--co-color:#d97706}
+.callout-danger{--co-color:#dc2626}
+.callout-example{--co-color:#2563eb}
+.callout-question{--co-color:#0284c7}
+.callout-quote{--co-color:var(--muted)}
+.callout-title{
+  display:flex;align-items:center;gap:8px;padding:9px 14px;
+  font-size:13px;font-weight:700;color:var(--co-color);
+  background:color-mix(in srgb,var(--co-color) 9%,transparent);
+  list-style:none;
+}
+summary.callout-title{cursor:pointer;user-select:none}
+summary.callout-title::-webkit-details-marker{display:none}
+summary.callout-title .chev{margin-left:auto;transition:transform .16s ease}
+details.callout[open] > summary.callout-title .chev{transform:rotate(90deg)}
+.co-ico{display:inline-flex;align-items:center}
+.callout-body{padding:10px 15px 12px;font-size:14.5px}
+.callout-body > :first-child{margin-top:0}
+.callout-body > :last-child{margin-bottom:0}
+
+/* KaTeX & Math Blocks */
+.math-block{
+  position:relative;margin:1.3rem 0;padding:18px 22px;
+  border-radius:12px;border:1px solid var(--border);background:var(--bg);
+  overflow-x:auto;text-align:center;
+}
+.math-block .math-render{min-width:min-content}
+.math-block .katex-display{margin:0}
+.math-copy{
+  position:absolute;top:8px;right:8px;
+  font-size:11px;padding:2px 8px;border-radius:6px;font-family:inherit;
+  border:1px solid var(--border);background:var(--surface);color:var(--muted);
+  cursor:pointer;opacity:0;transition:opacity .15s,color .15s;
+}
+.math-block:hover .math-copy,.math-copy:focus-visible{opacity:1}
+.math-copy:hover{color:var(--accent);border-color:var(--accent)}
+.math-inline{padding:0 2px}
+.math-fallback{font-family:"JetBrains Mono",Consolas,monospace;font-size:.9em;color:var(--fg-heading)}
+
+/* Interactive Diagram Stage (Mermaid / Graphviz / SVG) */
+.diagram-stage{
+  margin:1.35rem 0;border-radius:14px;border:1px solid var(--border);
+  background:var(--bg);overflow:hidden;box-shadow:0 2px 10px rgba(0,0,0,.03);
+}
+.diagram-bar{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+  padding:7px 12px;background:var(--code-head);border-bottom:1px solid var(--border);
+}
+.diagram-badge{
+  font-family:"JetBrains Mono",ui-monospace,monospace;font-size:11px;font-weight:700;
+  letter-spacing:.05em;color:var(--accent);
+}
+.diagram-actions{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.dg-btn{
+  font-size:11px;padding:2px 8px;border-radius:6px;font-family:inherit;
+  border:1px solid var(--border);background:var(--surface);color:var(--muted);
+  cursor:pointer;transition:all .14s;
+}
+.dg-btn:hover,.dg-btn.active{color:var(--accent);border-color:var(--accent);background:var(--accent-soft)}
+.diagram-canvas{
+  padding:20px;overflow:auto;min-height:110px;text-align:center;
+  background-image:radial-gradient(color-mix(in srgb,var(--fg) 10%,transparent) 1px,transparent 1px);
+  background-size:18px 18px;
+}
+.diagram-inner{
+  display:block;width:100%;transform-origin:top center;transition:transform .14s ease;
+}
+.diagram-inner svg{max-width:100%;height:auto;display:block;margin:0 auto}
+.diagram-source{
+  margin:0;padding:14px 16px;border-top:1px solid var(--border);
+  background:var(--code-bg);overflow-x:auto;font-size:12.5px;
+  font-family:"JetBrains Mono",Consolas,monospace;
+}
+.diagram-error{padding:12px 16px;border-radius:8px;color:var(--warn);font-size:13px;background:var(--surface);border:1px dashed var(--warn)}
+
+/* Lightbox Dialog */
+dialog.lightbox{
+  width:min(94vw,1260px);height:min(88vh,860px);max-width:none;max-height:none;
+  padding:0;border:1px solid var(--border-strong);border-radius:16px;
+  background:var(--surface);color:var(--fg);box-shadow:var(--shadow-pop);
+  overflow:hidden;flex-direction:column;
+}
+dialog.lightbox[open]{display:flex}
+dialog.lightbox::backdrop{background:rgba(10,12,16,.68);backdrop-filter:blur(6px)}
+.lb-bar{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:10px 16px;background:var(--code-head);border-bottom:1px solid var(--border);
+}
+.lb-title{font-family:"JetBrains Mono",monospace;font-size:12px;font-weight:700;color:var(--fg-heading)}
+.lb-controls{display:flex;align-items:center;gap:6px}
+.lb-stage{
+  flex:1;overflow:hidden;display:grid;place-items:center;padding:24px;cursor:grab;
+  background-image:radial-gradient(color-mix(in srgb,var(--fg) 10%,transparent) 1px,transparent 1px);
+  background-size:20px 20px;user-select:none;
+}
+.lb-stage.dragging{cursor:grabbing}
+.lb-content{display:flex;align-items:center;justify-content:center;transform-origin:center center;transition:transform .08s ease-out}
+.lb-content img{max-width:85vw;max-height:74vh;width:auto;height:auto;display:block;border-radius:8px}
+.lb-content svg{display:block;border-radius:8px}
+
+/* Code Blocks with Header Bar & Syntax Highlighting */
 article pre{
   position:relative;background:var(--code-bg);
   padding:0;border-radius:12px;border:1px solid var(--border);
@@ -997,9 +1773,7 @@ article pre{
   font-size:11px;color:var(--muted);user-select:none;
 }
 .code-lang{font-family:"JetBrains Mono","Cascadia Mono",ui-monospace,Consolas,monospace;font-weight:600;text-transform:uppercase;letter-spacing:.05em}
-article pre > code{
-  display:block;padding:14px 18px;overflow-x:auto;line-height:1.56;
-}
+article pre > code{display:block;padding:14px 18px;overflow-x:auto;line-height:1.58}
 article code{font-family:"JetBrains Mono","Cascadia Mono",ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.865em}
 article :not(pre)>code{
   background:var(--code-bg);padding:2px 6px;border-radius:5px;border:1px solid var(--border);
@@ -1012,17 +1786,31 @@ article :not(pre)>code{
 }
 .copy-btn:hover{color:var(--fg);border-color:var(--border-strong)}
 .copy-btn.copied{color:var(--accent);border-color:var(--accent)}
+.tok-kw{color:var(--syn-kw);font-weight:600}
+.tok-str{color:var(--syn-str)}
+.tok-num{color:var(--syn-num)}
+.tok-com{color:var(--syn-com);font-style:italic}
+.tok-fn{color:var(--syn-fn)}
+.tok-type{color:var(--syn-type)}
+.tok-add{color:var(--syn-add)}
+.tok-del{color:var(--syn-del)}
 
 /* Tables */
+.table-wrap{
+  margin:1.3rem 0;overflow-x:auto;
+  border:1px solid var(--border);border-radius:12px;background:var(--surface);
+}
+.table-wrap table{margin:0;border:0;border-radius:0;display:table;width:100%}
 article table{
   display:block;overflow-x:auto;border-collapse:separate;border-spacing:0;width:100%;
-  margin:1.3rem 0;border:1px solid var(--border);border-radius:11px;
+  margin:1.3rem 0;border:1px solid var(--border);border-radius:12px;
   font-variant-numeric:tabular-nums;font-size:14px;
 }
-article th{background:var(--code-head);color:var(--fg-heading);font-weight:600;text-align:left;padding:9px 14px;border-bottom:1px solid var(--border)}
-article td{padding:8px 14px;border-bottom:1px solid var(--border)}
+article th{background:var(--code-head);color:var(--fg-heading);font-weight:600;text-align:left;padding:10px 14px;border-bottom:1px solid var(--border)}
+article td{padding:9px 14px;border-bottom:1px solid var(--border);vertical-align:top}
 article th:first-child,article td:first-child{min-width:110px}
 article tr:last-child td{border-bottom:0}
+article tbody tr:nth-child(even) td{background:color-mix(in srgb,var(--bg) 42%,transparent)}
 article tbody tr:hover td{background:var(--hover-tint)}
 .wikilink-missing{color:var(--warn);border-bottom:1px dashed var(--warn);cursor:help}
 
@@ -1093,9 +1881,11 @@ mark{background:var(--mark-bg);color:inherit;padding:0 3px;border-radius:3px}
 
 /* Right TOC */
 aside.toc{
+  grid-column:3;
   position:sticky;top:54px;z-index:10;max-height:calc(100vh - 54px);
   overflow-y:auto;padding:36px 20px 32px 8px;
 }
+:root[data-toc="hidden"] aside.toc{display:none}
 .toc-title{font-size:11px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);margin:0 0 10px 10px}
 .toc-list{list-style:none;margin:0;padding:0;border-left:1px solid var(--border)}
 .toc-list a{
@@ -1147,21 +1937,28 @@ dialog.palette::backdrop{background:rgba(12,14,18,.52);backdrop-filter:blur(5px)
 }
 
 @media(max-width:1180px){
-  .layout{grid-template-columns:260px minmax(0,1fr)}
+  .layout{grid-template-columns:var(--col-side) minmax(0,1fr)}
   aside.toc{display:none}
 }
 @media(max-width:860px){
   .menu-btn{display:inline-flex}
-  .breadcrumb,.search-trigger .kbd{display:none}
-  .layout{grid-template-columns:1fr}
+  .breadcrumb,.search-trigger .kbd,.layout-trigger .l-text{display:none}
+  .layout{grid-template-columns:minmax(0,1fr)}
   aside.sidebar{
     display:none;position:fixed;left:0;top:54px;width:296px;z-index:26;
     background:var(--sidebar);box-shadow:0 12px 32px rgba(0,0,0,.25);
   }
-  aside.sidebar.open{display:block}
-  main.reader-wrap{padding:20px 18px 64px}
+  aside.sidebar.open{display:block !important}
+  main.reader-wrap{grid-column:1;padding:20px 18px 64px}
   .paper{padding:0}
   .doc-pager{grid-template-columns:1fr}
+}
+@media print{
+  .topbar,.sidebar-backdrop,aside.sidebar,aside.toc,.back-top,.code-bar,.diagram-bar,.math-copy,.doc-pager,.theme-popover,.layout-popover,dialog{display:none !important}
+  .layout{display:block !important}
+  main.reader-wrap{padding:0 !important;background:#fff !important}
+  .paper{max-width:100% !important}
+  body{background:#fff !important;color:#111 !important}
 }
 </style>
 </head>
@@ -1174,6 +1971,7 @@ dialog.palette::backdrop{background:rgba(12,14,18,.52);backdrop-filter:blur(5px)
   </div>
   <div class="topbar-right">
     <button class="search-trigger" id="searchTrigger" type="button">{{SVG_SEARCH}}<span>搜索文档</span><span class="kbd">Ctrl K</span></button>
+    <button class="layout-trigger" id="layoutTrigger" type="button" aria-haspopup="true" aria-expanded="false" aria-label="版式与视图设置" title="版式与视图设置">{{SVG_LAYOUT}}<span class="l-text">版式</span></button>
     <div class="theme-wrap" id="themeWrap">
       <button class="theme-trigger" id="themeTrigger" type="button" aria-haspopup="true" aria-expanded="false" aria-label="切换配色主题">
         <span class="swatch-dot" aria-hidden="true"></span>
@@ -1184,6 +1982,43 @@ dialog.palette::backdrop{background:rgba(12,14,18,.52);backdrop-filter:blur(5px)
   </div>
   <div class="read-progress" id="readProgress"></div>
 </header>
+
+<div class="layout-popover" id="layoutPopover" role="dialog" aria-label="版式设置" hidden>
+  <div class="tp-head">
+    <span class="tp-title">阅读版式与专注视图</span>
+    <button class="tp-auto" id="focusModeBtn" type="button">专注阅读</button>
+  </div>
+  <div class="lp-row">
+    <span class="lp-label">正文宽度</span>
+    <div class="lp-segs">
+      <button class="lp-btn" type="button" data-lkey="width" data-lval="narrow">标准 840</button>
+      <button class="lp-btn" type="button" data-lkey="width" data-lval="normal">宽幅 1020</button>
+      <button class="lp-btn" type="button" data-lkey="width" data-lval="wide">全宽 100%</button>
+    </div>
+  </div>
+  <div class="lp-row">
+    <span class="lp-label">正文字号</span>
+    <div class="lp-segs">
+      <button class="lp-btn" type="button" data-lkey="font" data-lval="sm">紧凑 14.5</button>
+      <button class="lp-btn" type="button" data-lkey="font" data-lval="md">默认 15.5</button>
+      <button class="lp-btn" type="button" data-lkey="font" data-lval="lg">舒适 17</button>
+    </div>
+  </div>
+  <div class="lp-row">
+    <span class="lp-label">字体风格</span>
+    <div class="lp-segs">
+      <button class="lp-btn" type="button" data-lkey="family" data-lval="sans">现代无衬线</button>
+      <button class="lp-btn" type="button" data-lkey="family" data-lval="serif">书卷衬线</button>
+    </div>
+  </div>
+  <div class="lp-row">
+    <span class="lp-label"><span>侧边栏开关</span><span class="kbd">[ / ]</span></span>
+    <div class="lp-toggles">
+      <button class="lp-toggle" id="toggleSidebarBtn" type="button"><span>左侧目录</span><span>显示</span></button>
+      <button class="lp-toggle" id="toggleTocBtn" type="button"><span>右侧大纲</span><span>显示</span></button>
+    </div>
+  </div>
+</div>
 
 <div class="theme-popover" id="themePopover" role="menu" hidden>
   <div class="tp-head">
@@ -1257,6 +2092,21 @@ dialog.palette::backdrop{background:rgba(12,14,18,.52);backdrop-filter:blur(5px)
 
 <button class="back-top" id="backTopBtn" type="button" aria-label="回到顶部">{{SVG_UP}}<span>顶部</span></button>
 
+<dialog class="lightbox" id="lightboxDialog">
+  <div class="lb-bar">
+    <span class="lb-title" id="lbTitle">图表全屏预览</span>
+    <div class="lb-controls">
+      <button class="dg-btn" id="lbOutBtn" type="button">−</button>
+      <button class="dg-btn" id="lbResetBtn" type="button">100%</button>
+      <button class="dg-btn" id="lbInBtn" type="button">+</button>
+      <button class="dg-btn" id="lbCloseBtn" type="button">关闭 ESC</button>
+    </div>
+  </div>
+  <div class="lb-stage" id="lbStage">
+    <div class="lb-content" id="lbContent"></div>
+  </div>
+</dialog>
+
 <dialog class="palette" id="palDialog">
   <div class="pal-head">
     {{SVG_SEARCH}}
@@ -1268,7 +2118,7 @@ dialog.palette::backdrop{background:rgba(12,14,18,.52);backdrop-filter:blur(5px)
   </div>
   <div class="pal-foot">
     <span>↑↓ 选择 · Enter 打开 · Esc 关闭</span>
-    <span>快捷键 <span class="kbd">/</span> 或 <span class="kbd">Ctrl K</span></span>
+    <span>快捷键 <span class="kbd">/</span> 或 <span class="kbd">Ctrl K</span> · 栏位 <span class="kbd">[</span> <span class="kbd">]</span></span>
   </div>
 </dialog>
 
@@ -1284,7 +2134,6 @@ dialog.palette::backdrop{background:rgba(12,14,18,.52);backdrop-filter:blur(5px)
     midnight: '午夜靛青',
     plum: '绛紫星云'
   };
-  const themeWrap = document.getElementById('themeWrap');
   const themeTrigger = document.getElementById('themeTrigger');
   const themePopover = document.getElementById('themePopover');
   const themeLabel = document.getElementById('themeLabel');
@@ -1303,10 +2152,44 @@ dialog.palette::backdrop{background:rgba(12,14,18,.52);backdrop-filter:blur(5px)
   applyTheme(document.documentElement.dataset.theme || 'auto', false);
 
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
-    if ((document.documentElement.dataset.theme || 'auto') === 'auto') {
-      applyTheme('auto', false);
-    }
+    if ((document.documentElement.dataset.theme || 'auto') === 'auto') applyTheme('auto', false);
   });
+
+  // Layout controls popover
+  const layoutTrigger = document.getElementById('layoutTrigger');
+  const layoutPopover = document.getElementById('layoutPopover');
+  const focusModeBtn = document.getElementById('focusModeBtn');
+  const toggleSidebarBtn = document.getElementById('toggleSidebarBtn');
+  const toggleTocBtn = document.getElementById('toggleTocBtn');
+
+  const layoutState = {
+    width: document.documentElement.dataset.width || 'normal',
+    font: document.documentElement.dataset.font || 'md',
+    family: document.documentElement.dataset.family || 'sans',
+    sidebar: document.documentElement.dataset.sidebar || 'open',
+    toc: document.documentElement.dataset.toc || 'open'
+  };
+  function syncLayoutUI(persist) {
+    document.documentElement.dataset.width = layoutState.width;
+    document.documentElement.dataset.font = layoutState.font;
+    document.documentElement.dataset.family = layoutState.family;
+    document.documentElement.dataset.sidebar = layoutState.sidebar;
+    document.documentElement.dataset.toc = layoutState.toc;
+    if (persist) localStorage.setItem('kb-layout', JSON.stringify(layoutState));
+    layoutPopover.querySelectorAll('[data-lkey]').forEach(btn => {
+      btn.classList.toggle('active', layoutState[btn.dataset.lkey] === btn.dataset.lval);
+    });
+    const sideShown = layoutState.sidebar !== 'collapsed';
+    const tocShown = layoutState.toc !== 'hidden';
+    toggleSidebarBtn.classList.toggle('active', sideShown);
+    toggleSidebarBtn.lastElementChild.textContent = sideShown ? '显示' : '隐藏';
+    toggleTocBtn.classList.toggle('active', tocShown);
+    toggleTocBtn.lastElementChild.textContent = tocShown ? '显示' : '隐藏';
+    const isFocus = !sideShown && !tocShown;
+    focusModeBtn.classList.toggle('active', isFocus);
+    focusModeBtn.textContent = isFocus ? '退出专注' : '专注阅读';
+  }
+  syncLayoutUI(false);
 
   function closeThemePopover() {
     if (!themePopover.hidden) {
@@ -1314,11 +2197,25 @@ dialog.palette::backdrop{background:rgba(12,14,18,.52);backdrop-filter:blur(5px)
       themeTrigger.setAttribute('aria-expanded', 'false');
     }
   }
+  function closeLayoutPopover() {
+    if (!layoutPopover.hidden) {
+      layoutPopover.hidden = true;
+      layoutTrigger.setAttribute('aria-expanded', 'false');
+    }
+  }
   themeTrigger.addEventListener('click', e => {
     e.stopPropagation();
+    closeLayoutPopover();
     const open = themePopover.hidden;
     themePopover.hidden = !open;
     themeTrigger.setAttribute('aria-expanded', String(open));
+  });
+  layoutTrigger.addEventListener('click', e => {
+    e.stopPropagation();
+    closeThemePopover();
+    const open = layoutPopover.hidden;
+    layoutPopover.hidden = !open;
+    layoutTrigger.setAttribute('aria-expanded', String(open));
   });
   themePopover.addEventListener('click', e => {
     e.stopPropagation();
@@ -1327,8 +2224,31 @@ dialog.palette::backdrop{background:rgba(12,14,18,.52);backdrop-filter:blur(5px)
     applyTheme(btn.dataset.pick, true);
     closeThemePopover();
   });
+  layoutPopover.addEventListener('click', e => {
+    e.stopPropagation();
+    const seg = e.target.closest('[data-lkey]');
+    if (seg) {
+      layoutState[seg.dataset.lkey] = seg.dataset.lval;
+      syncLayoutUI(true);
+    }
+  });
+  toggleSidebarBtn.addEventListener('click', () => {
+    layoutState.sidebar = layoutState.sidebar === 'collapsed' ? 'open' : 'collapsed';
+    syncLayoutUI(true);
+  });
+  toggleTocBtn.addEventListener('click', () => {
+    layoutState.toc = layoutState.toc === 'hidden' ? 'open' : 'hidden';
+    syncLayoutUI(true);
+  });
+  focusModeBtn.addEventListener('click', () => {
+    const enterFocus = !(layoutState.sidebar === 'collapsed' && layoutState.toc === 'hidden');
+    layoutState.sidebar = enterFocus ? 'collapsed' : 'open';
+    layoutState.toc = enterFocus ? 'hidden' : 'open';
+    syncLayoutUI(true);
+  });
   document.addEventListener('click', e => {
     if (!themeTrigger.contains(e.target) && !themePopover.contains(e.target)) closeThemePopover();
+    if (!layoutTrigger.contains(e.target) && !layoutPopover.contains(e.target)) closeLayoutPopover();
   });
 
   // Mobile sidebar drawer + backdrop
@@ -1369,10 +2289,7 @@ dialog.palette::backdrop{background:rgba(12,14,18,.52);backdrop-filter:blur(5px)
     sideClear.classList.toggle('show', q.length > 0);
     if (!q) {
       navItems.forEach(li => { li.style.display = ''; });
-      dirGroups.forEach((d, idx) => {
-        d.style.display = '';
-        d.open = initialOpen[idx];
-      });
+      dirGroups.forEach((d, idx) => { d.style.display = ''; d.open = initialOpen[idx]; });
       sideCount.textContent = '知识目录';
       sideEmpty.style.display = 'none';
       syncFoldLabel();
@@ -1384,7 +2301,6 @@ dialog.palette::backdrop{background:rgba(12,14,18,.52);backdrop-filter:blur(5px)
       li.style.display = ok ? '' : 'none';
       if (ok) matched++;
     });
-    // Show directory if its own name matches or any descendant nav item is visible
     for (let i = dirGroups.length - 1; i >= 0; i--) {
       const d = dirGroups[i];
       const selfMatch = (d.dataset.dir || '').includes(q);
@@ -1407,14 +2323,87 @@ dialog.palette::backdrop{background:rgba(12,14,18,.52);backdrop-filter:blur(5px)
   sideFilter.addEventListener('input', applySideFilter);
   sideClear.addEventListener('click', () => { sideFilter.value = ''; applySideFilter(); sideFilter.focus(); });
 
-  // Code block header bar + copy button
+  // Wrap tables safely for horizontal scrolling
+  document.querySelectorAll('article > table, .callout-body > table').forEach(tbl => {
+    const wrap = document.createElement('div');
+    wrap.className = 'table-wrap';
+    tbl.replaceWith(wrap);
+    wrap.appendChild(tbl);
+  });
+
+  // Offline syntax highlighter + code header bar
+  const KW_SETS = {
+    go: new Set(['package','import','func','return','if','else','for','range','switch','case','default','break','continue','type','struct','interface','map','chan','go','defer','select','var','const','true','false','nil']),
+    c: new Set(['if','else','for','while','do','switch','case','default','return','break','continue','struct','enum','union','typedef','class','public','private','protected','const','static','virtual','override','auto','void','int','float','double','char','bool','true','false','nullptr','NULL','template','typename','namespace','using','include','size_t','uint32_t','uint64_t']),
+    py: new Set(['def','class','return','if','elif','else','for','while','in','not','and','or','is','import','from','as','with','try','except','finally','raise','yield','async','await','lambda','pass','break','continue','True','False','None','self']),
+    js: new Set(['function','return','if','else','for','while','of','in','switch','case','default','break','continue','const','let','var','class','extends','import','export','from','async','await','try','catch','finally','throw','new','typeof','true','false','null','undefined']),
+    sh: new Set(['if','then','else','elif','fi','for','do','done','while','case','esac','in','function','return','export','local','echo','exit','cd','mkdir','rm','cp','mv','grep','curl','git','go','node','python']),
+    sql: new Set(['SELECT','FROM','WHERE','INSERT','INTO','VALUES','UPDATE','SET','DELETE','CREATE','TABLE','VIRTUAL','USING','INDEX','IF','NOT','EXISTS','JOIN','LEFT','RIGHT','ON','AND','OR','ORDER','BY','GROUP','LIMIT','AS','DISTINCT','MATCH','NULL','DEFAULT','PRIMARY','KEY']),
+    rust: new Set(['fn','let','mut','const','struct','enum','impl','trait','for','in','while','loop','if','else','match','return','use','pub','mod','crate','async','await','true','false','Some','None','Ok','Err'])
+  };
+  KW_SETS.cpp = KW_SETS.c; KW_SETS['c++'] = KW_SETS.c; KW_SETS.ts = KW_SETS.js; KW_SETS.tsx = KW_SETS.js; KW_SETS.jsx = KW_SETS.js;
+  KW_SETS.python = KW_SETS.py; KW_SETS.bash = KW_SETS.sh; KW_SETS.zsh = KW_SETS.sh; KW_SETS.powershell = KW_SETS.sh; KW_SETS.ps1 = KW_SETS.sh;
+
+  function highlightCode(codeEl, rawLang) {
+    const lang = (rawLang || '').toLowerCase();
+    const kws = KW_SETS[lang];
+    const isStructured = lang === 'json' || lang === 'yaml' || lang === 'yml' || lang === 'diff';
+    if (!kws && !isStructured) return;
+    const text = codeEl.textContent || '';
+    if (text.length > 60000) return;
+
+    const frag = document.createDocumentFragment();
+    const addTok = (cls, str) => {
+      if (!cls) { frag.appendChild(document.createTextNode(str)); return; }
+      const sp = document.createElement('span');
+      sp.className = cls;
+      sp.textContent = str;
+      frag.appendChild(sp);
+    };
+
+    if (lang === 'diff') {
+      text.split('\n').forEach((ln, idx, arr) => {
+        const cls = ln.startsWith('+') && !ln.startsWith('+++') ? 'tok-add' : ln.startsWith('-') && !ln.startsWith('---') ? 'tok-del' : ln.startsWith('@@') ? 'tok-kw' : '';
+        addTok(cls, ln + (idx < arr.length - 1 ? '\n' : ''));
+      });
+      codeEl.replaceChildren(frag);
+      return;
+    }
+
+    const tokenRe = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|#[^\n]*|--[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\x60(?:\\.|[^\x60\\])*\x60|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+    let last = 0, m;
+    while ((m = tokenRe.exec(text)) !== null) {
+      if (m.index > last) addTok('', text.slice(last, m.index));
+      const t = m[0];
+      let cls = '';
+      if (t.startsWith('//') || t.startsWith('/*') || (t.startsWith('#') && !['c','cpp','c++'].includes(lang)) || (t.startsWith('--') && lang === 'sql')) {
+        cls = 'tok-com';
+      } else if (t.startsWith('"') || t.startsWith("'") || t.startsWith('\x60')) {
+        cls = 'tok-str';
+      } else if (/^\d/.test(t)) {
+        cls = 'tok-num';
+      } else if (kws && (kws.has(t) || (lang === 'sql' && kws.has(t.toUpperCase())))) {
+        cls = 'tok-kw';
+      } else if (/^[A-Z][A-Za-z0-9_]*$/.test(t) && t.length > 1) {
+        cls = 'tok-type';
+      } else if (text[tokenRe.lastIndex] === '(') {
+        cls = 'tok-fn';
+      }
+      addTok(cls, t);
+      last = tokenRe.lastIndex;
+    }
+    if (last < text.length) addTok('', text.slice(last));
+    codeEl.replaceChildren(frag);
+  }
+
   document.querySelectorAll('article pre').forEach(pre => {
     const codeEl = pre.querySelector('code');
-    if (codeEl && codeEl.classList.contains('language-mermaid')) return;
+    if (codeEl && (codeEl.classList.contains('language-mermaid') || codeEl.classList.contains('language-dot') || codeEl.classList.contains('language-graphviz') || codeEl.classList.contains('language-svg'))) return;
     let lang = 'text';
     if (codeEl) {
       const m = codeEl.className.match(/language-([a-zA-Z0-9_+-]+)/);
       if (m) lang = m[1];
+      highlightCode(codeEl, lang);
     }
     const bar = document.createElement('div');
     bar.className = 'code-bar';
@@ -1430,15 +2419,71 @@ dialog.palette::backdrop{background:rgba(12,14,18,.52);backdrop-filter:blur(5px)
       await navigator.clipboard.writeText(code);
       btn.textContent = '已复制';
       btn.classList.add('copied');
-      setTimeout(() => {
-        btn.textContent = '复制';
-        btn.classList.remove('copied');
-      }, 1500);
+      setTimeout(() => { btn.textContent = '复制'; btn.classList.remove('copied'); }, 1500);
     });
     bar.appendChild(langSpan);
     bar.appendChild(btn);
     pre.prepend(bar);
   });
+
+  // Lightbox for Diagrams & Images
+  const lbDlg = document.getElementById('lightboxDialog');
+  const lbTitle = document.getElementById('lbTitle');
+  const lbStage = document.getElementById('lbStage');
+  const lbContent = document.getElementById('lbContent');
+  const lbResetBtn = document.getElementById('lbResetBtn');
+  let lbScale = 1, lbX = 0, lbY = 0, dragging = false, sx = 0, sy = 0;
+
+  function applyLbTransform() {
+    lbContent.style.transform = 'translate(' + lbX + 'px,' + lbY + 'px) scale(' + lbScale + ')';
+    lbResetBtn.textContent = Math.round(lbScale * 100) + '%';
+  }
+  function openLightbox(node, titleText) {
+    lbTitle.textContent = titleText || '全屏查看';
+    lbContent.replaceChildren(node);
+    lbScale = 1; lbX = 0; lbY = 0;
+    applyLbTransform();
+    if (!lbDlg.open) lbDlg.showModal();
+  }
+  window.__kbOpenLightboxSVG = (svgEl, label) => {
+    const clone = svgEl.cloneNode(true);
+    const vb = svgEl.viewBox && svgEl.viewBox.baseVal;
+    const rect = svgEl.getBoundingClientRect();
+    const nw = (vb && vb.width) ? vb.width : (rect.width || 640);
+    const nh = (vb && vb.height) ? vb.height : (rect.height || 360);
+    const fit = Math.min((window.innerWidth * 0.82) / nw, (window.innerHeight * 0.72) / nh, 2.8);
+    const dw = Math.max(240, Math.round(nw * fit));
+    const dh = Math.max(120, Math.round(nh * fit));
+    clone.removeAttribute('style');
+    clone.setAttribute('width', String(dw));
+    clone.setAttribute('height', String(dh));
+    clone.style.width = dw + 'px';
+    clone.style.height = dh + 'px';
+    clone.style.display = 'block';
+    openLightbox(clone, label);
+  };
+
+  document.querySelectorAll('#article img').forEach(img => {
+    img.addEventListener('click', () => {
+      const clone = document.createElement('img');
+      clone.src = img.src;
+      clone.alt = img.alt || '';
+      openLightbox(clone, img.alt || '图片预览');
+    });
+  });
+  document.getElementById('lbOutBtn').addEventListener('click', () => { lbScale = Math.max(0.4, lbScale - 0.2); applyLbTransform(); });
+  document.getElementById('lbInBtn').addEventListener('click', () => { lbScale = Math.min(4, lbScale + 0.2); applyLbTransform(); });
+  lbResetBtn.addEventListener('click', () => { lbScale = 1; lbX = 0; lbY = 0; applyLbTransform(); });
+  document.getElementById('lbCloseBtn').addEventListener('click', () => lbDlg.close());
+  lbDlg.addEventListener('click', e => { if (e.target === lbDlg) lbDlg.close(); });
+  lbStage.addEventListener('wheel', e => {
+    e.preventDefault();
+    lbScale = Math.min(4, Math.max(0.4, lbScale + (e.deltaY < 0 ? 0.12 : -0.12)));
+    applyLbTransform();
+  }, { passive: false });
+  lbStage.addEventListener('mousedown', e => { dragging = true; sx = e.clientX - lbX; sy = e.clientY - lbY; lbStage.classList.add('dragging'); });
+  window.addEventListener('mousemove', e => { if (!dragging) return; lbX = e.clientX - sx; lbY = e.clientY - sy; applyLbTransform(); });
+  window.addEventListener('mouseup', () => { dragging = false; lbStage.classList.remove('dragging'); });
 
   // Heading anchor links & Right TOC rail
   const tocRail = document.getElementById('tocRail');
@@ -1495,7 +2540,7 @@ dialog.palette::backdrop{background:rgba(12,14,18,.52);backdrop-filter:blur(5px)
   updateScrollUI();
   backTopBtn.addEventListener('click', () => window.scrollTo({ top: 0, behavior: 'smooth' }));
 
-  // Ctrl+K / '/' Search Palette
+  // Ctrl+K / '/' Search Palette & '[' / ']' side panel shortcuts
   const dlg = document.getElementById('palDialog');
   const palInput = document.getElementById('palInput');
   const palRes = document.getElementById('palResults');
@@ -1503,6 +2548,7 @@ dialog.palette::backdrop{background:rgba(12,14,18,.52);backdrop-filter:blur(5px)
 
   function openPalette() {
     closeThemePopover();
+    closeLayoutPopover();
     if (!dlg.open) dlg.showModal();
     palInput.focus();
     palInput.select();
@@ -1510,9 +2556,14 @@ dialog.palette::backdrop{background:rgba(12,14,18,.52);backdrop-filter:blur(5px)
   document.getElementById('searchTrigger').addEventListener('click', openPalette);
   dlg.addEventListener('click', e => { if (e.target === dlg) dlg.close(); });
   document.addEventListener('keydown', e => {
-    if (e.key === 'Escape') closeThemePopover();
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openPalette(); }
-    else if (e.key === '/' && !['INPUT','TEXTAREA'].includes(document.activeElement.tagName) && !dlg.open) { e.preventDefault(); openPalette(); }
+    if (e.key === 'Escape') { closeThemePopover(); closeLayoutPopover(); }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openPalette(); return; }
+    const typing = ['INPUT','TEXTAREA'].includes(document.activeElement.tagName);
+    if (!typing && !dlg.open && !lbDlg.open) {
+      if (e.key === '/') { e.preventDefault(); openPalette(); }
+      else if (e.key === '[') { layoutState.sidebar = layoutState.sidebar === 'collapsed' ? 'open' : 'collapsed'; syncLayoutUI(true); }
+      else if (e.key === ']') { layoutState.toc = layoutState.toc === 'hidden' ? 'open' : 'hidden'; syncLayoutUI(true); }
+    }
   });
 
   function esc(s) { return (s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
@@ -1551,6 +2602,6 @@ dialog.palette::backdrop{background:rgba(12,14,18,.52);backdrop-filter:blur(5px)
   });
 })();
 </script>
-{{MERMAID_SCRIPT}}
+{{EXTRA_SCRIPTS}}
 </body>
 </html>`

@@ -17,7 +17,7 @@ Designed for **Agent-first execution** across:
 | [llmwiki-review](skills/llmwiki-review/SKILL.md) | Inspect, diff, approve, or reject staged candidates in `.llmwiki/candidates/` | None (pure Agent) |
 | [llmwiki-maintain](skills/llmwiki-maintain/SKILL.md) | Deterministic link/citation/duplicate/staleness scan (`--scope`, `--all-dirs`) + Agent semantic evaluation | `lint_wiki.py` (read-only by default) |
 | [llmwiki-export](skills/llmwiki-export/SKILL.md) | Export to `llms-txt`, `llms-full`, `json`, `json-ld`, `graphml`, `marp`, `okf` + review-gated OKF import/round-trip | `export_wiki.py` |
-| [llmwiki-serve](skills/llmwiki-serve/SKILL.md) | Serve & deploy a single-binary Go web viewer (`goldmark` + LRU cache + SQLite FTS5 `trigram` search + `Ctrl+K` palette + backlinks + 6 switchable themes) | `kb-server` (Go source) |
+| [llmwiki-serve](skills/llmwiki-serve/SKILL.md) | Serve & deploy a single-binary Go web viewer (`goldmark` + KaTeX math + Mermaid/Graphviz/SVG diagram stage + callouts + LRU cache + SQLite FTS5 `trigram` search + `Ctrl+K` palette + 6 themes & layout controls) | `kb-server` (Go source) |
 
 ## Requirements
 

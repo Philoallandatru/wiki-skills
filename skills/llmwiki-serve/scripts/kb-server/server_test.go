@@ -135,6 +135,82 @@ func TestExcludedDirsAndHotReload(t *testing.T) {
 	}
 }
 
+func TestRichMarkdownMathCalloutsFootnotesAndLayout(t *testing.T) {
+	tmp := t.TempDir()
+	doc := `---
+title: Math & Diagrams
+---
+
+# Math & Diagrams
+
+Complexity is **$O(1)$** and indexed term is $a_i + b_j$, while cost is $100 and code ` + "`$HOME`" + `.
+
+$$
+E = mc^2
+$$
+
+` + "```math" + `
+\sum_{i=1}^n x_i
+` + "```" + `
+
+` + "```mermaid" + `
+flowchart LR
+    A --> B
+` + "```" + `
+
+> [!TIP] 提示标题
+> 第一行内容
+
+> [!WARNING]- 折叠警告
+> 第二行内容
+
+Ref footnote[^1].
+
+[^1]: 脚注内容
+`
+	_ = os.WriteFile(filepath.Join(tmp, "rich.md"), []byte(doc), 0o644)
+
+	cache := NewLRUCache(32)
+	store, err := NewStore(tmp, nil, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	h := buildHandler("RichTest", store, cache)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/rich.md", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	body := rec.Body.String()
+
+	checks := []string{
+		`class="math-inline" data-math="O(1)"`,
+		`class="math-inline" data-math="a_i + b_j"`,
+		`cost is $100`,
+		`<code>$HOME</code>`,
+		`class="math-block" data-math="E = mc^2"`,
+		`class="math-block" data-math="\sum_{i=1}^n x_i"`,
+		`katex.min.css`,
+		`class="language-mermaid"`,
+		`mermaid.esm.min.mjs`,
+		`class="callout callout-tip"`,
+		`提示标题`,
+		`<details class="callout callout-warning">`,
+		`class="footnotes"`,
+		`脚注内容`,
+		`id="layoutTrigger"`,
+		`id="layoutPopover"`,
+		`id="lightboxDialog"`,
+	}
+	for _, want := range checks {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing expected output %q", want)
+		}
+	}
+}
+
 func BenchmarkWarmCacheHit(b *testing.B) {
 	tmp := b.TempDir()
 	_ = os.MkdirAll(filepath.Join(tmp, "wiki"), 0o755)
